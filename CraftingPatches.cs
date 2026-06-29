@@ -1,0 +1,198 @@
+using System;
+using HarmonyLib;
+
+namespace CraftingTweaks;
+
+[HarmonyPatch(typeof(PlayerCamera), "Start")]
+internal static class PlayerCameraStartPatch
+{
+    private static void Postfix(PlayerCamera __instance)
+    {
+        CraftingTweaksUi.Ensure(__instance);
+    }
+}
+
+[HarmonyPatch(typeof(PlayerCamera), "RefreshCurrentlySelectedRecipe")]
+[HarmonyAfter("org.bepinex.plugins.qol.craftingpreview", "org.bepinex.plugins.qol.bulkcrafting")]
+[HarmonyPriority(Priority.Last)]
+internal static class RefreshSelectedRecipePatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(PlayerCamera __instance)
+    {
+        CraftingTweaksUi.RefreshSelectedRecipe(__instance);
+    }
+}
+
+[HarmonyPatch(typeof(PlayerCamera), "RefreshRecipeList")]
+internal static class RefreshRecipeListPatch
+{
+    [HarmonyPrefix]
+    [HarmonyPriority(Priority.First)]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting")]
+    private static bool Prefix(PlayerCamera __instance, ref bool __state)
+    {
+        __state = false;
+        if (CraftingSequence.InProgress)
+        {
+            return false;
+        }
+
+        try
+        {
+            bool handled = CraftingTweaksUi.TryRefreshRecipeListWithAutoCrafts(__instance);
+            __state = handled;
+            return !handled;
+        }
+        catch (Exception ex)
+        {
+            CraftingTweaksPlugin.Log?.LogWarning(
+                $"Planner-aware recipe list failed; falling back to vanilla list: {ex.Message}");
+            return true;
+        }
+    }
+
+    [HarmonyPostfix]
+    [HarmonyPriority(Priority.Last)]
+    [HarmonyAfter("org.bepinex.plugins.qol.bulkcrafting")]
+    private static void Postfix(PlayerCamera __instance, bool __state)
+    {
+        if (CraftingSequence.InProgress || __state)
+        {
+            return;
+        }
+
+        CraftingTweaksUi.RefreshRecipeRows(__instance);
+        CraftingTweaksUi.RefreshQuickCrafts(__instance);
+    }
+}
+
+[HarmonyPatch(typeof(PlayerCamera), "TryCraft")]
+[HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+[HarmonyPriority(Priority.First)]
+internal static class TryCraftPatch
+{
+    [HarmonyPrefix]
+    [HarmonyPriority(1000)]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+    private static bool Prefix(PlayerCamera __instance, ref FavoriteIngredientScope __state)
+    {
+        __state = null;
+        if (__instance == null || Recipes.recipes == null || __instance.selectedRecipe < 0 ||
+            __instance.selectedRecipe >= Recipes.recipes.Count)
+        {
+            return true;
+        }
+
+        Recipe recipe = Recipes.recipes[__instance.selectedRecipe];
+
+        // Calls made by our sequence must flow into vanilla/KrokMP. Only the
+        // final recipe is allowed to borrow favorited ingredients.
+        if (CraftingSequence.InProgress)
+        {
+            if (__instance.selectedRecipe == CraftingSequence.FinalRecipeIndex &&
+                FavoriteCraftOverride.IsArmed(recipe))
+            {
+                __state = FavoriteIngredientScope.Begin(__instance);
+                FavoriteCraftOverride.Consume(recipe);
+            }
+
+            return true;
+        }
+
+        int bulkAmount = CraftingTweaksPlugin.BulkCrafting?.Value == true
+            ? BulkCraftSelection.AmountFor(__instance)
+            : 1;
+        if (bulkAmount > 1)
+        {
+            CraftingTweaksPlugin.Log?.LogInfo(
+                $"Bulk craft starting for {recipe.simpleName}; requested amount {bulkAmount}.");
+            CraftingTweaksPlugin.StartComponentSequence(__instance, recipe.index,
+                __instance.selectedRecipe, bulkAmount);
+            return false;
+        }
+
+        if (FavoriteCraftOverride.IsArmed(recipe))
+        {
+            FavoriteIngredientScope testScope = FavoriteIngredientScope.Begin(__instance);
+            if (recipe.GetItemsForRecipe() != null)
+            {
+                __state = testScope;
+                FavoriteCraftOverride.Consume(recipe);
+                CraftingTweaksUi.RefreshRail(__instance);
+                return true;
+            }
+
+            testScope.Dispose();
+        }
+
+        if (CraftingTweaksPlugin.ComponentAutoCraft.Value && recipe.GetItemsForRecipe() == null)
+        {
+            Recipe firstStep = ComponentCraftPlanner.FindNextCraftStep(recipe, __instance.body);
+            if (firstStep != null)
+            {
+                CraftingTweaksPlugin.Log?.LogInfo(
+                    $"Component auto-craft starting for {recipe.simpleName}; first QoL-style step is {firstStep.simpleName}.");
+                CraftingTweaksPlugin.StartComponentSequence(__instance, recipe.index);
+                return false;
+            }
+
+            CraftingTweaksPlugin.Log?.LogWarning(
+                $"Component auto-craft could not plan {recipe.simpleName} from PlayerCamera.TryCraft.");
+        }
+
+        return true;
+    }
+
+    [HarmonyPostfix]
+    private static void Postfix(PlayerCamera __instance, FavoriteIngredientScope __state)
+    {
+        __state?.Dispose();
+        CraftingAvailabilityCache.Invalidate();
+        CraftingTweaksUi.InvalidateRecipeListCache();
+        CraftingTweaksUi.RefreshDynamic(__instance);
+    }
+
+    [HarmonyFinalizer]
+    private static Exception Finalizer(Exception __exception, FavoriteIngredientScope __state)
+    {
+        __state?.Dispose();
+        return __exception;
+    }
+}
+
+// Some crafting UI and compatibility mods call Recipe.TryMake directly. This
+// is the authoritative game operation, so keep a guarded fallback here. Calls
+// made by our own sequence pass through unchanged and remain multiplayer-safe
+// because the sequence itself invokes PlayerCamera.TryCraft for every step.
+[HarmonyPatch(typeof(Recipe), "TryMake")]
+internal static class RecipeTryMakePatch
+{
+    [HarmonyPrefix]
+    [HarmonyPriority(1000)]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+    private static bool Prefix(Recipe __instance)
+    {
+        if (__instance == null || CraftingSequence.InProgress ||
+            CraftingTweaksPlugin.ComponentAutoCraft == null ||
+            !CraftingTweaksPlugin.ComponentAutoCraft.Value ||
+            __instance.GetItemsForRecipe() != null)
+        {
+            return true;
+        }
+
+        PlayerCamera camera = PlayerCamera.main;
+        Recipe firstStep = ComponentCraftPlanner.FindNextCraftStep(__instance, camera?.body);
+        if (camera == null || firstStep == null)
+        {
+            CraftingTweaksPlugin.Log?.LogWarning(
+                $"Component auto-craft could not plan {__instance.simpleName} from Recipe.TryMake.");
+            return true;
+        }
+
+        CraftingTweaksPlugin.Log?.LogInfo(
+            $"Component auto-craft starting for {__instance.simpleName} via Recipe.TryMake; first QoL-style step is {firstStep.simpleName}.");
+        CraftingTweaksPlugin.StartComponentSequence(camera, __instance.index);
+        return false;
+    }
+}
