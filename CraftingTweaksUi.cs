@@ -156,7 +156,7 @@ internal static class CraftingTweaksUi
 
         var list = source
             .OrderByDescending(item => item.availability.CanCraft)
-            .ThenBy(item => item.recipe.simpleName)
+            .ThenBy(item => item.recipe.INT)
             .ThenBy(item => item.recipe.index)
             .ToList();
 
@@ -308,9 +308,11 @@ internal static class CraftingTweaksUi
                     planningContext, cachedAvailability)))
                 .ToList();
 
-        List<(Recipe recipe, ComponentCraftPlanner.CraftingAvailability availability)> list =
-            source.Where(row => row.availability.CanCraft).ToList();
-        list.AddRange(source.Where(row => !row.availability.CanCraft));
+        var list = source
+            .OrderByDescending(item => item.availability.CanCraft)
+            .ThenBy(item => item.recipe.INT)
+            .ThenBy(item => item.recipe.index)
+            .ToList();
 
         CraftingInventory.Snapshot counterSnapshot = snapshot;
         if (CraftingTweaksPlugin.InventoryCounters.Value && counterSnapshot == null)
