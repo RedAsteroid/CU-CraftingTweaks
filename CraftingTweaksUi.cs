@@ -59,6 +59,302 @@ internal static class CraftingTweaksUi
     private static bool cachedRecipeListReady;
     private static float cachedRecipeListHeight;
     private static int cachedRecipeListRowCount;
+    private static bool _isMultiplayerDetected = false;
+    private static float _lastMultiplayerCheck = -999f;
+    private static bool _isRefreshing = false;
+
+    /// <summary>
+    /// 检测是否在多人游戏环境中
+    /// </summary>
+    private static bool IsMultiplayer()
+    {
+        if (Time.unscaledTime - _lastMultiplayerCheck < 2f)
+            return _isMultiplayerDetected;
+
+        _lastMultiplayerCheck = Time.unscaledTime;
+
+        try
+        {
+            var pluginType = Type.GetType("KrokoshaCasualtiesMP.Plugin, KrokoshaCasualtiesMP");
+            if (pluginType != null)
+            {
+                _isMultiplayerDetected = true;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug($"Multiplayer detection error: {ex.Message}");
+        }
+
+        _isMultiplayerDetected = false;
+        return false;
+    }
+
+    /// <summary>
+    /// 多人游戏专用的同步刷新方法
+    /// </summary>
+    private static bool PerformMultiplayerRefresh(PlayerCamera camera, Item itemFilterOverride)
+    {
+        if (camera == null || camera.recipeListContent == null || Recipes.recipes == null)
+            return false;
+
+        ClearRecipeRowPool();
+        CancelRecipeRowBuild();
+        if (RecipeObjectsField?.GetValue(camera) is List<GameObject> oldRows)
+        {
+            foreach (GameObject row in oldRows)
+            {
+                if (row != null)
+                {
+                    UnityEngine.Object.Destroy(row);
+                }
+            }
+            oldRows.Clear();
+        }
+
+        if (RecipePreviewObjectsField?.GetValue(camera) is List<GameObject> oldPreviews)
+        {
+            foreach (GameObject preview in oldPreviews)
+            {
+                if (preview != null)
+                {
+                    UnityEngine.Object.Destroy(preview);
+                }
+            }
+            oldPreviews.Clear();
+        }
+
+        InvalidateRecipeListCache();
+
+        Item itemFilter = itemFilterOverride ?? RecipeItemFilterField?.GetValue(camera) as Item;
+        object selectedCategoryValue = SelectedRecipeCategoryField?.GetValue(camera);
+        Recipes.RecipeCategory? selectedCategory = selectedCategoryValue is Recipes.RecipeCategory category
+            ? category : null;
+
+        IEnumerable<Recipe> visibleRecipes = Recipes.GetVisibleRecipes(itemFilter)
+            .Where(recipe => recipe != null)
+            .OrderBy(recipe => recipe.INT);
+
+        if (selectedCategory.HasValue && string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
+        {
+            visibleRecipes = visibleRecipes.Where(recipe => recipe.category == selectedCategory.Value);
+        }
+
+        if (!string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
+        {
+            visibleRecipes = visibleRecipes.Where(recipe => RecipeMatchesFilter(recipe, camera.recipeFilter));
+        }
+
+        CraftingInventory.Snapshot snapshot = CraftingInventory.CaptureSnapshot(camera.body);
+        ComponentCraftPlanner.PlanningContext planningContext = snapshot?.PlanningContext;
+
+        var source = visibleRecipes
+            .Select(recipe => (recipe, availability: ComponentCraftPlanner.GetAvailability(recipe, planningContext)))
+            .Where(item => item.recipe != null)
+            .ToList();
+
+        var list = source
+            .OrderByDescending(item => item.availability.CanCraft)
+            .ThenBy(item => item.recipe.simpleName)
+            .ThenBy(item => item.recipe.index)
+            .ToList();
+
+        List<GameObject> rows = new List<GameObject>();
+        RecipeObjectsField?.SetValue(camera, rows);
+
+        Color availableColor = PlayerCamera.clearerRecipes
+            ? new Color(0.5f, 1f, 0.5f)
+            : Color.white;
+        Color unavailableColor = PlayerCamera.clearerRecipes
+            ? new Color(0.5f, 0f, 0f)
+            : new Color(0.3f, 0.3f, 0.3f);
+
+        CraftingInventory.Snapshot counterSnapshot = CraftingTweaksPlugin.InventoryCounters.Value
+            ? CraftingInventory.CaptureSnapshot(camera.body)
+            : null;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            var item = list[i];
+            if (item.recipe == null) continue;
+
+            GameObject row = Utils.Create("Special/RecipeBox", camera.recipeListContent);
+
+            row.GetComponent<RectTransform>().anchoredPosition = new Vector2(-9f, -i * 64f);
+
+            row.transform.GetChild(0).GetComponent<TextMeshProUGUI>().text = item.recipe.fullName;
+            row.transform.GetChild(0).GetComponent<TextMeshProUGUI>().color =
+                item.availability.CanCraft ? availableColor : unavailableColor;
+
+            row.transform.GetChild(1).GetComponent<TextMeshProUGUI>().text = item.recipe.INT.ToString();
+            row.transform.GetChild(1).GetComponent<TextMeshProUGUI>().color =
+                camera.RecipeINTToColor(item.recipe.INT);
+
+            (Sprite sprite, Color color) = item.recipe.resultSprite;
+            Image icon = row.transform.GetChild(2).GetComponent<Image>();
+            icon.sprite = sprite;
+            icon.color = RecipeIconColor(camera, item.recipe, item.availability, color);
+            icon.GetComponent<RectTransform>().sizeDelta =
+                PlayerCamera.ImageSizeDelta(sprite.texture, 3f, 42f);
+
+            row.GetComponent<Image>().color = item.availability.CanCraft ? availableColor : unavailableColor;
+
+            int recipeIndex = item.recipe.index;
+            Button button = row.GetComponent<Button>();
+            button.onClick.RemoveAllListeners();
+            button.onClick.AddListener(() => camera.SelectRecipe(recipeIndex));
+
+            UITooltip tooltip = row.GetComponent<UITooltip>() ?? row.AddComponent<UITooltip>();
+            tooltip.skipLocale = true;
+            tooltip.tipName = item.recipe.simpleName;
+            tooltip.tipDesc = item.recipe.description;
+
+            RecipeRowBinding binding = row.GetComponent<RecipeRowBinding>() ?? row.AddComponent<RecipeRowBinding>();
+            binding.RecipeIndex = item.recipe.index;
+            binding.Availability = item.availability;
+
+            if (counterSnapshot != null)
+            {
+                RefreshRecipeRowCounter(row, item.recipe, counterSnapshot);
+            }
+
+            rows.Add(row);
+        }
+
+        camera.recipeListContent.sizeDelta = new Vector2(1f, list.Count * 64f);
+
+        RecipeItemFilterField?.SetValue(camera, null);
+
+        camera.RefreshCurrentlySelectedRecipe();
+
+        string cacheKey = RecipeListCacheKey(camera, itemFilter, selectedCategory, false);
+        SetRecipeListCache(camera, cacheKey, list.Count, true);
+
+        CraftingTweaksPlugin.Log?.LogDebug($"[Multiplayer] Built {list.Count} recipe rows synchronously");
+
+        return true;
+    }
+
+    /// <summary>
+    /// 单机模式：原有的异步分帧刷新逻辑
+    /// </summary>
+    private static bool PerformSingleplayerRefresh(PlayerCamera camera, Item itemFilterOverride)
+    {
+        if (camera == null || camera.recipeListContent == null || Recipes.recipes == null)
+            return false;
+
+        Color availableColor = PlayerCamera.clearerRecipes
+            ? new Color(0.5f, 1f, 0.5f)
+            : Color.white;
+        Color unavailableColor = PlayerCamera.clearerRecipes
+            ? new Color(0.5f, 0f, 0f)
+            : new Color(0.3f, 0.3f, 0.3f);
+
+        Item itemFilter = itemFilterOverride ?? RecipeItemFilterField?.GetValue(camera) as Item;
+        object selectedCategoryValue = SelectedRecipeCategoryField?.GetValue(camera);
+        Recipes.RecipeCategory? selectedCategory = selectedCategoryValue is Recipes.RecipeCategory category
+            ? category
+            : null;
+
+        bool usingAvailabilityCache = CraftingAvailabilityCache.TryGet(camera,
+            out CraftingInventory.Snapshot cachedSnapshot,
+            out IReadOnlyDictionary<int, ComponentCraftPlanner.CraftingAvailability> cachedAvailability);
+        string recipeListCacheKey = RecipeListCacheKey(camera, itemFilter, selectedCategory,
+            usingAvailabilityCache);
+        if (TryReuseCachedRecipeRows(camera, recipeListCacheKey))
+        {
+            RecipeItemFilterField?.SetValue(camera, null);
+            RefreshDynamic(camera);
+            return true;
+        }
+
+        CancelRecipeRowBuild();
+        InvalidateRecipeListCache();
+        int buildGeneration = ++recipeBuildGeneration;
+        if (RecipeObjectsField?.GetValue(camera) is List<GameObject> oldRows)
+        {
+            foreach (GameObject row in oldRows)
+            {
+                ReleaseRecipeRow(row);
+            }
+        }
+
+        List<GameObject> rows = new List<GameObject>();
+        RecipeObjectsField?.SetValue(camera, rows);
+
+        CraftingInventory.Snapshot snapshot = usingAvailabilityCache
+            ? cachedSnapshot
+            : CraftingTweaksPlugin.ScanMode == CraftingTweaksPlugin.AvailabilityBackend.Vanilla
+                ? null
+                : CraftingInventory.CaptureSnapshot(camera.body);
+        ComponentCraftPlanner.PlanningContext planningContext = snapshot?.PlanningContext;
+        IEnumerable<Recipe> visibleRecipes = Recipes.GetVisibleRecipes(itemFilter)
+            .OrderBy(recipe => recipe.INT);
+
+        if (selectedCategory.HasValue && string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
+        {
+            visibleRecipes = visibleRecipes.Where(recipe => recipe.category == selectedCategory.Value);
+        }
+
+        if (!string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
+        {
+            visibleRecipes = visibleRecipes.Where(recipe => RecipeMatchesFilter(recipe, camera.recipeFilter));
+        }
+
+        List<(Recipe recipe, ComponentCraftPlanner.CraftingAvailability availability)> source =
+            visibleRecipes
+                .Select(recipe => (recipe, CachedOrLiveAvailability(recipe, camera.body,
+                    planningContext, cachedAvailability)))
+                .ToList();
+
+        List<(Recipe recipe, ComponentCraftPlanner.CraftingAvailability availability)> list =
+            source.Where(row => row.availability.CanCraft).ToList();
+        list.AddRange(source.Where(row => !row.availability.CanCraft));
+
+        CraftingInventory.Snapshot counterSnapshot = snapshot;
+        if (CraftingTweaksPlugin.InventoryCounters.Value && counterSnapshot == null)
+        {
+            counterSnapshot = CraftingInventory.CaptureSnapshot(camera.body);
+        }
+
+        int initialRows = Mathf.Min(list.Count, CraftingTweaksPlugin.RecipeRowsPerFrame);
+        for (int i = 0; i < initialRows; i++)
+        {
+            BuildRecipeRow(camera, rows, list[i].recipe, list[i].availability, i,
+                availableColor, unavailableColor, counterSnapshot);
+        }
+
+        camera.recipeListContent.sizeDelta = new Vector2(1f, list.Count * 64f);
+        RecipeItemFilterField?.SetValue(camera, null);
+        camera.RefreshCurrentlySelectedRecipe();
+        SetRecipeListCache(camera, recipeListCacheKey, list.Count, initialRows >= list.Count);
+        if (initialRows < list.Count && CraftingTweaksPlugin.IsLoaded)
+        {
+            recipeBuildCoroutine = PluginRuntime.StartCoroutine(
+                BuildRecipeRowsOverTime(camera, rows, list, initialRows,
+                    availableColor, unavailableColor, counterSnapshot, buildGeneration));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 完全清空配方行池
+    /// </summary>
+    private static void ClearRecipeRowPool()
+    {
+        foreach (GameObject row in recipeRowPool)
+        {
+            if (row != null)
+            {
+                UnityEngine.Object.Destroy(row);
+            }
+        }
+        recipeRowPool.Clear();
+        CraftingTweaksPlugin.Log?.LogDebug($"[Multiplayer] Cleared recipe row pool");
+    }
+
 
     internal static void Ensure(PlayerCamera camera)
     {
@@ -476,106 +772,35 @@ internal static class CraftingTweaksUi
 
     internal static bool TryRefreshRecipeListWithAutoCrafts(PlayerCamera camera, Item itemFilterOverride)
     {
-        if (camera == null || camera.recipeListContent == null || Recipes.recipes == null)
+        return TryRefreshRecipeListWithAutoCrafts(camera, itemFilterOverride, false);
+    }
+
+    internal static bool TryRefreshRecipeListWithAutoCrafts(PlayerCamera camera, Item itemFilterOverride, bool forceSync)
+    {
+        if (_isRefreshing)
         {
+            CraftingTweaksPlugin.Log?.LogDebug("[Multiplayer] Refresh already in progress, skipping...");
             return false;
         }
 
-        Color availableColor = PlayerCamera.clearerRecipes
-            ? new Color(0.5f, 1f, 0.5f)
-            : Color.white;
-        Color unavailableColor = PlayerCamera.clearerRecipes
-            ? new Color(0.5f, 0f, 0f)
-            : new Color(0.3f, 0.3f, 0.3f);
-
-        Item itemFilter = itemFilterOverride != null
-            ? itemFilterOverride
-            : RecipeItemFilterField?.GetValue(camera) as Item;
-        object selectedCategoryValue = SelectedRecipeCategoryField?.GetValue(camera);
-        Recipes.RecipeCategory? selectedCategory = selectedCategoryValue is Recipes.RecipeCategory category
-            ? category
-            : null;
-
-        bool usingAvailabilityCache = CraftingAvailabilityCache.TryGet(camera,
-            out CraftingInventory.Snapshot cachedSnapshot,
-            out IReadOnlyDictionary<int, ComponentCraftPlanner.CraftingAvailability> cachedAvailability);
-        string recipeListCacheKey = RecipeListCacheKey(camera, itemFilter, selectedCategory,
-            usingAvailabilityCache);
-        if (TryReuseCachedRecipeRows(camera, recipeListCacheKey))
+        try
         {
-            RecipeItemFilterField?.SetValue(camera, null);
-            RefreshDynamic(camera);
-            return true;
-        }
+            _isRefreshing = true;
 
-        CancelRecipeRowBuild();
-        InvalidateRecipeListCache();
-        int buildGeneration = ++recipeBuildGeneration;
-        if (RecipeObjectsField?.GetValue(camera) is List<GameObject> oldRows)
-        {
-            foreach (GameObject row in oldRows)
+            bool isMultiplayer = forceSync || IsMultiplayer();
+
+            if (isMultiplayer)
             {
-                ReleaseRecipeRow(row);
+                CraftingTweaksPlugin.Log?.LogDebug("[Multiplayer] Using synchronous refresh mode");
+                return PerformMultiplayerRefresh(camera, itemFilterOverride);
             }
+
+            return PerformSingleplayerRefresh(camera, itemFilterOverride);
         }
-
-        List<GameObject> rows = new List<GameObject>();
-        RecipeObjectsField?.SetValue(camera, rows);
-
-        CraftingInventory.Snapshot snapshot = usingAvailabilityCache
-            ? cachedSnapshot
-            : CraftingTweaksPlugin.ScanMode == CraftingTweaksPlugin.AvailabilityBackend.Vanilla
-                ? null
-                : CraftingInventory.CaptureSnapshot(camera.body);
-        ComponentCraftPlanner.PlanningContext planningContext = snapshot?.PlanningContext;
-        IEnumerable<Recipe> visibleRecipes = Recipes.GetVisibleRecipes(itemFilter)
-            .OrderBy(recipe => recipe.INT);
-
-        if (selectedCategory.HasValue && string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
+        finally
         {
-            visibleRecipes = visibleRecipes.Where(recipe => recipe.category == selectedCategory.Value);
+            _isRefreshing = false;
         }
-
-        if (!string.IsNullOrEmpty(camera.recipeFilter) && itemFilter == null)
-        {
-            visibleRecipes = visibleRecipes.Where(recipe => RecipeMatchesFilter(recipe, camera.recipeFilter));
-        }
-
-        List<(Recipe recipe, ComponentCraftPlanner.CraftingAvailability availability)> source =
-            visibleRecipes
-                .Select(recipe => (recipe, CachedOrLiveAvailability(recipe, camera.body,
-                    planningContext, cachedAvailability)))
-                .ToList();
-
-        List<(Recipe recipe, ComponentCraftPlanner.CraftingAvailability availability)> list =
-            source.Where(row => row.availability.CanCraft).ToList();
-        list.AddRange(source.Where(row => !row.availability.CanCraft));
-
-        CraftingInventory.Snapshot counterSnapshot = snapshot;
-        if (CraftingTweaksPlugin.InventoryCounters.Value && counterSnapshot == null)
-        {
-            counterSnapshot = CraftingInventory.CaptureSnapshot(camera.body);
-        }
-
-        int initialRows = Mathf.Min(list.Count, CraftingTweaksPlugin.RecipeRowsPerFrame);
-        for (int i = 0; i < initialRows; i++)
-        {
-            BuildRecipeRow(camera, rows, list[i].recipe, list[i].availability, i,
-                availableColor, unavailableColor, counterSnapshot);
-        }
-
-        camera.recipeListContent.sizeDelta = new Vector2(1f, list.Count * 64f);
-        RecipeItemFilterField?.SetValue(camera, null);
-        camera.RefreshCurrentlySelectedRecipe();
-        SetRecipeListCache(camera, recipeListCacheKey, list.Count, initialRows >= list.Count);
-        if (initialRows < list.Count && CraftingTweaksPlugin.IsLoaded)
-        {
-            recipeBuildCoroutine = PluginRuntime.StartCoroutine(
-                BuildRecipeRowsOverTime(camera, rows, list, initialRows,
-                    availableColor, unavailableColor, counterSnapshot, buildGeneration));
-        }
-
-        return true;
     }
 
     private static IEnumerator BuildRecipeRowsOverTime(PlayerCamera camera, List<GameObject> rows,
@@ -944,21 +1169,36 @@ internal static class CraftingTweaksUi
         RefreshSelectedRecipe(camera);
     }
 
-    private static void RefreshRecipeRowCounter(GameObject row, Recipe recipe,
-        CraftingInventory.Snapshot snapshot)
+    private static void RefreshRecipeRowCounter(GameObject row, Recipe recipe, CraftingInventory.Snapshot snapshot)
     {
-        if (!CraftingTweaksPlugin.InventoryCounters.Value || row == null || recipe == null ||
-            snapshot == null || row.transform.childCount <= 2)
+        if (!CraftingTweaksPlugin.InventoryCounters.Value ||
+            row == null ||
+            recipe == null ||
+            snapshot == null ||
+            snapshot.AccessibleItems == null ||
+            row.transform == null ||
+            row.transform.childCount <= 2)
         {
             return;
         }
 
         Transform spriteSquare = row.transform.GetChild(2);
+        if (spriteSquare == null)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug($"[UI] Row {recipe.simpleName} has no child at index 2");
+            return;
+        }
+
         TextMeshProUGUI count = spriteSquare.Find(CountName)?.GetComponent<TextMeshProUGUI>();
         if (count == null)
         {
             count = CreateText(CountName, spriteSquare, string.Empty, 14f,
                 TextAlignmentOptions.BottomRight);
+            if (count == null)
+            {
+                return;
+            }
+
             RectTransform rect = count.rectTransform;
             rect.anchorMin = new Vector2(0f, 0f);
             rect.anchorMax = rect.anchorMin;
