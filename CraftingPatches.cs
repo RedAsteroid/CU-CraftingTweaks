@@ -29,7 +29,7 @@ internal static class RefreshRecipeListPatch
 {
     [HarmonyPrefix]
     [HarmonyPriority(Priority.First)]
-    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting")]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "CasualtiesMP")]
     private static bool Prefix(PlayerCamera __instance, ref bool __state)
     {
         __state = false;
@@ -68,13 +68,13 @@ internal static class RefreshRecipeListPatch
 }
 
 [HarmonyPatch(typeof(PlayerCamera), "TryCraft")]
-[HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+[HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "CasualtiesMP", "KrokoshaCasualtiesMP")]
 [HarmonyPriority(Priority.First)]
 internal static class TryCraftPatch
 {
     [HarmonyPrefix]
     [HarmonyPriority(1000)]
-    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "CasualtiesMP", "KrokoshaCasualtiesMP")]
     private static bool Prefix(PlayerCamera __instance, ref FavoriteIngredientScope __state)
     {
         __state = null;
@@ -86,10 +86,21 @@ internal static class TryCraftPatch
 
         Recipe recipe = Recipes.recipes[__instance.selectedRecipe];
 
+        if (!CraftingSequence.InProgress)
+        {
+            CraftingTweaksUi.NotifyCraftStarted();
+        }
+
         // Calls made by our sequence must flow into vanilla/KrokMP. Only the
         // final recipe is allowed to borrow favorited ingredients.
         if (CraftingSequence.InProgress)
         {
+            if (!CraftingSequence.InternalCraftCall)
+            {
+                __instance.PlayUISound(PlayerCamera.UISoundType.Deny);
+                return false;
+            }
+
             if (__instance.selectedRecipe == CraftingSequence.FinalRecipeIndex &&
                 FavoriteCraftOverride.IsArmed(recipe))
             {
@@ -115,7 +126,7 @@ internal static class TryCraftPatch
         if (FavoriteCraftOverride.IsArmed(recipe))
         {
             FavoriteIngredientScope testScope = FavoriteIngredientScope.Begin(__instance);
-            if (recipe.GetItemsForRecipe() != null)
+            if (CraftingInventory.GetItemsForRecipe(__instance.body, recipe) != null)
             {
                 __state = testScope;
                 FavoriteCraftOverride.Consume(recipe);
@@ -126,8 +137,15 @@ internal static class TryCraftPatch
             testScope.Dispose();
         }
 
-        if (CraftingTweaksPlugin.ComponentAutoCraft.Value && recipe.GetItemsForRecipe() == null)
+        if (CraftingTweaksPlugin.ComponentAutoCraft.Value &&
+            CraftingInventory.GetItemsForRecipe(__instance.body, recipe) == null)
         {
+            if (CraftPlanFailureCache.IsRecent(recipe))
+            {
+                CraftPlanFailureGuard.Mark(recipe);
+                return true;
+            }
+
             Recipe firstStep = ComponentCraftPlanner.FindNextCraftStep(recipe, __instance.body);
             if (firstStep != null)
             {
@@ -137,6 +155,8 @@ internal static class TryCraftPatch
                 return false;
             }
 
+            CraftPlanFailureCache.Mark(recipe);
+            CraftPlanFailureGuard.Mark(recipe);
             CraftingTweaksPlugin.Log?.LogWarning(
                 $"Component auto-craft could not plan {recipe.simpleName} from PlayerCamera.TryCraft.");
         }
@@ -149,8 +169,8 @@ internal static class TryCraftPatch
     {
         __state?.Dispose();
         CraftingAvailabilityCache.Invalidate();
-        CraftingTweaksUi.InvalidateRecipeListCache();
-        CraftingTweaksUi.RefreshDynamic(__instance);
+        CraftingTweaksUi.NotifyCraftCompleted();
+        CraftingTweaksUi.RefreshAfterCraft(__instance);
     }
 
     [HarmonyFinalizer]
@@ -170,13 +190,45 @@ internal static class RecipeTryMakePatch
 {
     [HarmonyPrefix]
     [HarmonyPriority(1000)]
-    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "KrokoshaCasualtiesMP")]
+    [HarmonyBefore("org.bepinex.plugins.qol.bulkcrafting", "CasualtiesMP", "KrokoshaCasualtiesMP")]
     private static bool Prefix(Recipe __instance)
     {
-        if (__instance == null || CraftingSequence.InProgress ||
+        if (__instance == null)
+        {
+            return true;
+        }
+
+        if (CraftingSequence.InProgress && !CraftingSequence.InternalCraftCall)
+        {
+            return false;
+        }
+
+        if (MultiplayerCompat.IsSessionActive)
+        {
+            PlayerCamera multiplayerCamera = PlayerCamera.main;
+            if (multiplayerCamera != null)
+            {
+                CraftingTweaksPlugin.Log?.LogInfo(
+                    $"Routing direct Recipe.TryMake for {__instance.simpleName} through the multiplayer craft sequence.");
+                CraftingTweaksPlugin.StartComponentSequence(multiplayerCamera, __instance.index);
+            }
+
+            return false;
+        }
+
+        if (CraftingSequence.InProgress ||
             CraftingTweaksPlugin.ComponentAutoCraft == null ||
             !CraftingTweaksPlugin.ComponentAutoCraft.Value ||
-            __instance.GetItemsForRecipe() != null)
+            CraftingInventory.GetItemsForRecipe(PlayerCamera.main?.body, __instance) != null)
+        {
+            return true;
+        }
+
+        // PlayerCamera.TryCraft already tried to plan this same recipe in this
+        // frame. Do not repeat the full inventory snapshot and recursive plan
+        // from the Recipe.TryMake fallback.
+        if (CraftPlanFailureGuard.Consume(__instance) ||
+            CraftPlanFailureCache.IsRecent(__instance))
         {
             return true;
         }
@@ -185,6 +237,7 @@ internal static class RecipeTryMakePatch
         Recipe firstStep = ComponentCraftPlanner.FindNextCraftStep(__instance, camera?.body);
         if (camera == null || firstStep == null)
         {
+            CraftPlanFailureCache.Mark(__instance);
             CraftingTweaksPlugin.Log?.LogWarning(
                 $"Component auto-craft could not plan {__instance.simpleName} from Recipe.TryMake.");
             return true;

@@ -6,6 +6,66 @@ using UnityEngine;
 
 namespace CraftingTweaks;
 
+internal static class CraftPlanFailureCache
+{
+    private const float CacheSeconds = 0.75f;
+    private static readonly Dictionary<int, float> Expirations =
+        new Dictionary<int, float>();
+
+    internal static bool IsRecent(Recipe recipe)
+    {
+        if (recipe == null || !Expirations.TryGetValue(recipe.index, out float expiresAt))
+        {
+            return false;
+        }
+
+        if (Time.unscaledTime >= expiresAt)
+        {
+            Expirations.Remove(recipe.index);
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static void Mark(Recipe recipe)
+    {
+        if (recipe != null && recipe.index >= 0)
+        {
+            Expirations[recipe.index] = Time.unscaledTime + CacheSeconds;
+        }
+    }
+
+    internal static void Clear()
+    {
+        Expirations.Clear();
+    }
+}
+
+internal static class CraftPlanFailureGuard
+{
+    private static int recipeIndex = -1;
+    private static int frame = -1;
+
+    internal static void Mark(Recipe recipe)
+    {
+        recipeIndex = recipe != null ? recipe.index : -1;
+        frame = Time.frameCount;
+    }
+
+    internal static bool Consume(Recipe recipe)
+    {
+        if (recipe == null || recipe.index != recipeIndex || Time.frameCount != frame)
+        {
+            return false;
+        }
+
+        recipeIndex = -1;
+        frame = -1;
+        return true;
+    }
+}
+
 internal static class ComponentCraftPlanner
 {
     // Keep automatic planning to known component-like outputs. Planning walks
@@ -96,7 +156,7 @@ internal static class ComponentCraftPlanner
 
         if (CraftingTweaksPlugin.ScanMode == CraftingTweaksPlugin.AvailabilityBackend.Vanilla)
         {
-            availability.Direct = recipe.GetItemsForRecipe() != null;
+            availability.Direct = CraftingInventory.GetItemsForRecipe(crafter, recipe) != null;
             if (availability.Direct)
             {
                 availability.CanCraft = true;
@@ -226,23 +286,41 @@ internal static class ComponentCraftPlanner
             return false;
         }
 
-        Recipe sourceRecipe = FindRecipeForResult(resultId, missingIngredient);
-        if (sourceRecipe == null)
+        foreach (Recipe sourceRecipe in FindRecipesForResult(resultId, missingIngredient))
         {
-            return false;
+            // Try each candidate on a clone so a failed recipe cannot leave
+            // consumed ingredients or partial plan steps behind.
+            InventorySimulation trialSimulation = simulation.Clone();
+            CraftingExecutionPlan trialPlan = new CraftingExecutionPlan();
+
+            activeChain.Add(resultId);
+            bool planned;
+            try
+            {
+                planned = TryPlanSingleCraft(sourceRecipe, trialSimulation, activeChain, depth,
+                    maxDepth, trialPlan);
+            }
+            finally
+            {
+                activeChain.Remove(resultId);
+            }
+
+            if (!planned || !trialSimulation.CanUse(missingIngredient))
+            {
+                // The candidate recipe can be made, but its result may still
+                // not satisfy the outer requirement (for example a 10 mL
+                // Bio-chem result for a 25 mL requirement). Try the next
+                // candidate before committing anything.
+                continue;
+            }
+
+            trialPlan.IntermediateOperations.Add(new CraftingPlanOperation(sourceRecipe));
+            simulation.CopyFrom(trialSimulation);
+            plan.IntermediateOperations.AddRange(trialPlan.IntermediateOperations);
+            return true;
         }
 
-        activeChain.Add(resultId);
-        bool planned = TryPlanSingleCraft(sourceRecipe, simulation, activeChain, depth,
-            maxDepth, plan);
-        activeChain.Remove(resultId);
-        if (!planned)
-        {
-            return false;
-        }
-
-        plan.IntermediateOperations.Add(new CraftingPlanOperation(sourceRecipe));
-        return true;
+        return false;
     }
 
     private static string AutoCraftResultId(RecipeItem ingredient)
@@ -253,11 +331,12 @@ internal static class ComponentCraftPlanner
             : null;
     }
 
-    private static Recipe FindRecipeForResult(string resultId, RecipeItem missingIngredient)
+    private static IEnumerable<Recipe> FindRecipesForResult(string resultId,
+        RecipeItem missingIngredient)
     {
         if (Recipes.recipes == null || string.IsNullOrEmpty(resultId))
         {
-            return null;
+            yield break;
         }
 
         IEnumerable<Recipe> candidates = Recipes.recipes;
@@ -274,23 +353,28 @@ internal static class ComponentCraftPlanner
                     !preferred.Contains(recipe.result.id, StringComparer.OrdinalIgnoreCase)));
         }
 
+        HashSet<int> seen = new HashSet<int>();
         foreach (Recipe candidate in candidates)
         {
-            if (!RecipeResultMatchesIngredient(candidate, missingIngredient))
+            if (candidate == null || !seen.Add(candidate.index) ||
+                !RecipeResultMatchesIngredient(candidate, missingIngredient))
             {
                 continue;
             }
 
-            return candidate;
+            yield return candidate;
         }
-
-        return null;
     }
 
     private static bool RecipeResultMatchesIngredient(Recipe candidate, RecipeItem missingIngredient)
     {
         if (candidate?.result == null || missingIngredient == null || !candidate.visible ||
             candidate.result.isLiquid != missingIngredient.isLiquid)
+        {
+            return false;
+        }
+
+        if (RecipeCompatibility.IsIgnored(missingIngredient, candidate.result.id))
         {
             return false;
         }
@@ -304,7 +388,9 @@ internal static class ComponentCraftPlanner
             }
 
             return missingIngredient.isLiquid ||
-                   candidate.result.resultCondition + 0.0001f >= missingIngredient.minimumCondition;
+                   RecipeCompatibility.CanUseNonLiquid(missingIngredient,
+                       candidate.result.resultCondition,
+                       RecipeCompatibility.ResultDestroyAtZero(candidate.result.id));
         }
 
         if (missingIngredient.isLiquid)
@@ -314,8 +400,12 @@ internal static class ComponentCraftPlanner
                        liquid.GetScaledQualities(candidate.result.resultCondition)) != null;
         }
 
-        return candidate.result.resultCondition + 0.0001f >= missingIngredient.minimumCondition &&
+        return RecipeCompatibility.CanUseNonLiquid(missingIngredient,
+                   candidate.result.resultCondition,
+                   RecipeCompatibility.ResultDestroyAtZero(candidate.result.id)) &&
+               Item.GlobalItems != null &&
                Item.GlobalItems.TryGetValue(candidate.result.id, out ItemInfo info) &&
+               info != null &&
                GetQualityThatMeetsCriteria(missingIngredient.quality, info.qualities) != null;
     }
 
@@ -455,6 +545,24 @@ internal static class ComponentCraftPlanner
             return clone;
         }
 
+        internal void CopyFrom(InventorySimulation other)
+        {
+            if (other == null)
+            {
+                return;
+            }
+
+            items.Clear();
+            itemsById?.Clear();
+            itemsByQuality?.Clear();
+            liquidContainers?.Clear();
+
+            foreach (SimulatedItem item in other.items)
+            {
+                AddSimulatedItem(item.Clone());
+            }
+        }
+
         internal SimulatedItem FindAndUse(RecipeItem ingredient)
         {
             SimulatedItem item = FindMatchingItem(ingredient);
@@ -465,6 +573,11 @@ internal static class ComponentCraftPlanner
 
             UseItem(ingredient, item);
             return item;
+        }
+
+        internal bool CanUse(RecipeItem ingredient)
+        {
+            return FindMatchingItem(ingredient) != null;
         }
 
         internal void AddRecipeResult(Recipe recipe)
@@ -563,21 +676,22 @@ internal static class ComponentCraftPlanner
                     continue;
                 }
 
-                if (item.ContainerItemCount > 0)
+                if (item.ContainerItemCount > 0 ||
+                    RecipeCompatibility.IsIgnored(ingredient, item.Id) ||
+                    !RecipeCompatibility.CanUseNonLiquid(ingredient, item.Condition,
+                        item.DestroyAtZeroCondition))
                 {
                     continue;
                 }
 
                 if (ingredient.specific)
                 {
-                    if (string.Equals(item.Id, ingredient.specificId, StringComparison.OrdinalIgnoreCase) &&
-                        item.Condition >= ingredient.minimumCondition)
+                    if (string.Equals(item.Id, ingredient.specificId, StringComparison.OrdinalIgnoreCase))
                     {
                         return item;
                     }
                 }
-                else if (item.Condition >= ingredient.minimumCondition &&
-                         GetQualityThatMeetsCriteria(ingredient.quality, item.Qualities) != null)
+                else if (GetQualityThatMeetsCriteria(ingredient.quality, item.Qualities) != null)
                 {
                     return item;
                 }
@@ -697,6 +811,11 @@ internal static class ComponentCraftPlanner
                 }
             }
 
+            if (item.DestroyAtZeroCondition && item.Condition <= 0f)
+            {
+                item.Destroyed = true;
+            }
+
             if (ingredient.destroyItem)
             {
                 item.Destroyed = true;
@@ -711,6 +830,7 @@ internal static class ComponentCraftPlanner
         internal float Condition;
         internal bool Destroyed;
         internal bool Favourited;
+        internal bool DestroyAtZeroCondition;
         internal int ContainerItemCount;
         internal bool IsLiquidContainer;
         internal readonly List<CraftingQuality> Qualities = new List<CraftingQuality>();
@@ -723,7 +843,8 @@ internal static class ComponentCraftPlanner
                 Actual = item,
                 Id = item.id,
                 Condition = item.condition,
-                Favourited = item.favourited
+                Favourited = item.favourited,
+                DestroyAtZeroCondition = item.Stats != null && item.Stats.destroyAtZeroCondition
             };
 
             if (item.Stats?.qualities != null)
@@ -753,13 +874,20 @@ internal static class ComponentCraftPlanner
 
         internal static SimulatedItem FromResult(string id, float condition)
         {
+            ItemInfo info = null;
+            if (Item.GlobalItems != null)
+            {
+                Item.GlobalItems.TryGetValue(id, out info);
+            }
+
             SimulatedItem simulated = new SimulatedItem
             {
                 Id = id,
-                Condition = condition
+                Condition = condition,
+                DestroyAtZeroCondition = info != null && info.destroyAtZeroCondition
             };
 
-            if (Item.GlobalItems.TryGetValue(id, out ItemInfo info) && info.qualities != null)
+            if (info?.qualities != null)
             {
                 foreach (CraftingQuality quality in info.qualities)
                 {
@@ -796,6 +924,7 @@ internal static class ComponentCraftPlanner
                 Condition = Condition,
                 Destroyed = Destroyed,
                 Favourited = Favourited,
+                DestroyAtZeroCondition = DestroyAtZeroCondition,
                 ContainerItemCount = ContainerItemCount,
                 IsLiquidContainer = IsLiquidContainer
             };
@@ -881,7 +1010,8 @@ internal static class CraftingInventory
             foreach (Collider2D collider in nearby)
             {
                 if (collider != null && collider.TryGetComponent(out Item item) && item != null &&
-                    body.DoPickupCheck(item, true) && seen.Add(item.GetInstanceID()))
+                    body.DoPickupCheck(item, true) && seen.Add(item.GetInstanceID()) &&
+                    (!MultiplayerCompat.IsSessionActive || MultiplayerCompat.IsReachAllowed(item, body)))
                 {
                     accessible.Add(item);
                 }
@@ -913,6 +1043,74 @@ internal static class CraftingInventory
     internal static List<Item> AccessibleItems(Body body)
     {
         return CaptureSnapshot(body).AccessibleItems;
+    }
+
+    /// <summary>
+    /// Ingredient matching equivalent to Recipe.GetItemsForRecipe. During a
+    /// multiplayer session the shared mod replaces that method with its own
+    /// reach-aware matcher, so use the same snapshot rules here instead.
+    /// </summary>
+    internal static List<Item> GetItemsForRecipe(Body body, Recipe recipe)
+    {
+        if (recipe == null)
+        {
+            return null;
+        }
+
+        if (body == null || !MultiplayerCompat.IsSessionActive)
+        {
+            return recipe.GetItemsForRecipe();
+        }
+
+        List<Item> matches = MatchRecipeIngredients(AccessibleItems(body), recipe,
+            out bool complete);
+        return complete ? matches : null;
+    }
+
+    /// <summary>
+    /// Ingredient matching equivalent to Recipe.GetItemsForRecipeThorough.
+    /// Missing requirements stay as null entries, as the game does.
+    /// </summary>
+    internal static List<Item> GetItemsForRecipeThorough(Body body, Recipe recipe)
+    {
+        if (recipe == null)
+        {
+            return null;
+        }
+
+        if (body == null || !MultiplayerCompat.IsSessionActive)
+        {
+            return recipe.GetItemsForRecipeThorough();
+        }
+
+        return MatchRecipeIngredients(AccessibleItems(body), recipe, out _);
+    }
+
+    private static List<Item> MatchRecipeIngredients(List<Item> items, Recipe recipe,
+        out bool complete)
+    {
+        List<Item> candidates = items ?? new List<Item>();
+        List<Item> exclusions = new List<Item>();
+        List<Item> matches = new List<Item>();
+        complete = true;
+
+        foreach (RecipeItem requirement in recipe.items)
+        {
+            Item match = requirement.GetMatchingItem(candidates, exclusions);
+            matches.Add(match);
+            if (match == null)
+            {
+                complete = false;
+                continue;
+            }
+
+            if (requirement.destroyItem && !requirement.isLiquid)
+            {
+                exclusions.Add(match);
+            }
+        }
+
+        return matches;
     }
 
     internal static float ResultMetric(Body body, RecipeResult result)
@@ -1004,6 +1202,9 @@ internal static class CraftingInventory
             return total;
         }
 
+        // The UI counter is a total inventory count, not a "currently usable
+        // for this requirement" count. Keep condition/noMax/destroy rules in
+        // the planner instead of hiding damaged or fully repaired items here.
         return items.Count(item => ingredient.DoesUseItemType(item));
     }
 
@@ -1063,13 +1264,14 @@ internal static class CraftingInventory
         }
 
         string kind = ingredient.isLiquid ? "L" : "I";
+        string damaged = RecipeCompatibility.RequiresDamagedItem(ingredient) ? "|D" : string.Empty;
         if (ingredient.specific)
         {
-            return kind + "|S|" + ingredient.specificId;
+            return kind + "|S|" + ingredient.specificId + damaged;
         }
 
         return kind + "|Q|" + (ingredient.quality?.id ?? string.Empty) + "|" +
-            (ingredient.quality?.amount ?? 0f).ToString("R");
+            (ingredient.quality?.amount ?? 0f).ToString("R") + damaged;
     }
 
     internal static float RequirementUseAmount(RecipeItem ingredient)

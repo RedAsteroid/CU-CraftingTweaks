@@ -37,6 +37,13 @@ internal static class CraftingAvailabilityCache
     {
         PublishFinishedBuildInternal();
 
+        // Together changes reach and sync state continuously. A worker-built
+        // snapshot is not a reliable source for the live recipe list.
+        if (MultiplayerCompat.IsSessionActive)
+        {
+            return;
+        }
+
         if (CraftingTweaksPlugin.PrecomputeAvailabilityWhileClosed?.Value != true ||
             CraftingSequence.InProgress ||
             camera?.body == null ||
@@ -94,6 +101,11 @@ internal static class CraftingAvailabilityCache
         snapshot = null;
         availability = null;
         stale = false;
+
+        if (MultiplayerCompat.IsSessionActive)
+        {
+            return false;
+        }
 
         if (CraftingTweaksPlugin.PrecomputeAvailabilityWhileClosed?.Value != true ||
             camera?.body == null ||

@@ -10,13 +10,16 @@
 
   <PropertyGroup>
     <GameDir Condition="'$(GameDir)' == ''">$(CASUALTIES_UNKNOWN_DIR)</GameDir>
+    <SteamRoot Condition="'$(SteamRoot)' == ''">$([MSBuild]::GetRegistryValue('HKEY_CURRENT_USER\Software\Valve\Steam', 'SteamPath'))</SteamRoot>
+    <GameDir Condition="'$(GameDir)' == '' and '$(SteamRoot)' != '' and Exists('$(SteamRoot)\steamapps\common\Casualties Unknown')">$(SteamRoot)\steamapps\common\Casualties Unknown</GameDir>
+    <GameDir Condition="'$(GameDir)' == '' and Exists('$(MSBuildProjectDirectory)\..\Casualties Unknown')">$(MSBuildProjectDirectory)\..\Casualties Unknown</GameDir>
     <BepInExCoreDir>$(GameDir)\BepInEx\core</BepInExCoreDir>
     <ManagedDir>$(GameDir)\CasualtiesUnknown_Data\Managed</ManagedDir>
   </PropertyGroup>
 
   <Target Name="ValidateGameReferences" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(GameDir)' == ''"
-      Text="GameDir is not set. Run build-and-install.bat, set CASUALTIES_UNKNOWN_DIR, or pass -p:GameDir=&quot;...\Casualties Unknown Demo&quot;." />
+      Text="GameDir is not set. Run build-and-install.bat, set CASUALTIES_UNKNOWN_DIR, or pass -p:GameDir=&quot;...\Casualties Unknown&quot;." />
     <Error Condition="'$(GameDir)' != '' and !Exists('$(BepInExCoreDir)\BepInEx.dll')"
       Text="Could not find BepInEx.dll at '$(BepInExCoreDir)\BepInEx.dll'. Install BepInEx or pass the correct -p:GameDir path." />
     <Error Condition="'$(GameDir)' != '' and !Exists('$(BepInExCoreDir)\0Harmony.dll')"
@@ -26,8 +29,6 @@
   </Target>
 
   <ItemGroup>
-    <ProjectReference Include="..\KefPluginRuntime\KefPluginRuntime.csproj" Private="false" />
-    <Compile Include="..\KefPluginRuntime\templates\KefPluginWarn.cs" Link="KefPluginWarn.cs" />
     <Reference Include="0Harmony">
       <HintPath>$(BepInExCoreDir)\0Harmony.dll</HintPath>
       <Private>false</Private>

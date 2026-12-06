@@ -7,13 +7,11 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
-using Kef.PluginRuntime;
 using UnityEngine;
 
 namespace CraftingTweaks;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
-[BepInDependency(PluginRuntime.PluginGuid, BepInDependency.DependencyFlags.HardDependency)]
 public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "kef.casualtiesunknown.craftingtweaks";
@@ -110,9 +108,9 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
         harmony = new Harmony(PluginGuid);
         harmony.PatchAll();
         IsLoaded = true;
-        PluginRuntime.RegisterUpdate(RuntimeUpdate);
+        CraftingTweaksRuntime.Initialize(RuntimeUpdate);
         Logger.LogInfo($"{PluginName} {PluginVersion} loaded. Recursive component auto-craft: {ComponentAutoCraft.Value}. Availability scan: {ScanMode}. Planner mode: {AutoCraftPlannerMode.Value} depth {PlannerMaxDepth}.");
-        PluginRuntime.StartCoroutine(LogCraftPatchOrderAfterStartup());
+        CraftingTweaksRuntime.StartCoroutine(LogCraftPatchOrderAfterStartup());
     }
 
     internal enum AvailabilityBackend
@@ -191,16 +189,25 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 
     private void RuntimeUpdate()
     {
+        PlayerCamera camera = PlayerCamera.main;
+        bool panelOpen = camera != null && camera.craftingPanel != null &&
+                         camera.craftingPanel.activeInHierarchy;
+
+        if (panelOpen)
+        {
+            CraftingTweaksUi.TickDeferredRecipeListRefresh(camera);
+        }
+
         if (Time.unscaledTime < nextUiRefresh)
         {
             return;
         }
 
         nextUiRefresh = Time.unscaledTime + 0.25f;
-        PlayerCamera camera = PlayerCamera.main;
-        if (camera != null && camera.craftingPanel != null && camera.craftingPanel.activeInHierarchy)
+        if (panelOpen)
         {
             CraftingTweaksUi.RefreshDynamic(camera);
+            CraftingTweaksUi.TickMultiplayerRecipeRefresh(camera);
             if (AutoRefreshCraftingListOnInventoryChange.Value)
             {
                 RefreshCraftingListWhenInventoryChanges(camera);
@@ -209,6 +216,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
         else
         {
             lastAvailabilitySignature = null;
+            CraftingTweaksUi.ResetMultiplayerRecipeRefresh();
             CraftingAvailabilityCache.Tick(camera);
             CraftingTweaksUi.PrewarmRecipeRowPool(camera);
         }
@@ -246,13 +254,13 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
             displayRecipeIndex = finalRecipeIndex;
         }
 
-        PluginRuntime.StartCoroutine(CraftingSequence.Run(camera, finalRecipeIndex, displayRecipeIndex,
-            amount));
+        CraftingTweaksRuntime.StartCoroutine(CraftingSequence.Run(camera, finalRecipeIndex,
+            displayRecipeIndex, amount));
     }
 
     private void OnDestroy()
     {
-        Logger.LogInfo("Plugin component destroyed; KefPluginRuntime callbacks remain active.");
+        Logger.LogInfo("Plugin component destroyed; Crafting Tweaks runtime callbacks remain active.");
     }
 }
 
@@ -418,7 +426,7 @@ internal sealed class FavoriteIngredientScope : IDisposable
     {
         using (FavoriteIngredientScope scope = Begin(camera))
         {
-            return recipe?.GetItemsForRecipe() != null;
+            return CraftingInventory.GetItemsForRecipe(camera?.body, recipe) != null;
         }
     }
 
@@ -442,8 +450,11 @@ internal sealed class FavoriteIngredientScope : IDisposable
 
 internal static class CraftingSequence
 {
+    private const float CraftStepTimeoutSeconds = 4f;
+
     internal static bool InProgress { get; private set; }
     internal static int FinalRecipeIndex { get; private set; } = -1;
+    internal static bool InternalCraftCall { get; set; }
 
     internal static IEnumerator Run(PlayerCamera camera, int finalRecipeIndex,
         int displayRecipeIndex, int requestedAmount)
@@ -467,25 +478,24 @@ internal static class CraftingSequence
                 for (int step = 0; step < 32; step++)
                 {
                     Recipe finalRecipe = Recipes.recipes[finalRecipeIndex];
-                    bool direct = finalRecipe.GetItemsForRecipe() != null;
+                    bool direct = CraftingInventory.GetItemsForRecipe(camera.body, finalRecipe) != null;
                     bool favoriteDirect = remaining == requestedAmount &&
                         FavoriteCraftOverride.IsArmed(finalRecipe) &&
                         FavoriteIngredientScope.CanCraft(camera, finalRecipe);
 
                     if (direct || favoriteDirect)
                     {
-                        float finalBefore = CraftingInventory.ResultMetric(camera.body, finalRecipe.result);
-                        CraftThroughCameraWithoutChangingPage(camera, finalRecipeIndex, displayRecipeIndex);
+                        bool accepted = false;
+                        yield return CraftOneStep(camera, finalRecipeIndex, displayRecipeIndex,
+                            finalRecipe, favoriteDirect, remaining > 1, value => accepted = value);
+                        if (!accepted)
+                        {
+                            break;
+                        }
+
                         completed++;
                         remaining--;
                         craftedOne = true;
-
-                        if (remaining > 0)
-                        {
-                            yield return WaitForCraftProgress(camera, finalRecipe.result, finalBefore,
-                                finalRecipe.simpleName);
-                        }
-
                         break;
                     }
 
@@ -497,19 +507,18 @@ internal static class CraftingSequence
                     Recipe intermediate = ComponentCraftPlanner.FindNextCraftStep(finalRecipe, camera.body);
                     if (intermediate == null)
                     {
+                        CraftPlanFailureCache.Mark(finalRecipe);
                         CraftingTweaksPlugin.Log?.LogWarning(
                             $"Component auto-craft stopped for {finalRecipe.simpleName}; QoL-style planner found no executable intermediate.");
                         break;
                     }
 
-                    float intermediateBefore = CraftingInventory.ResultMetric(camera.body, intermediate.result);
                     CraftingTweaksPlugin.Log?.LogInfo(
                         $"Component auto-craft step {step + 1}: {intermediate.simpleName} for {finalRecipe.simpleName}.");
-                    CraftThroughCameraWithoutChangingPage(camera, intermediate.index, displayRecipeIndex);
 
                     bool progressed = false;
-                    yield return WaitForCraftProgress(camera, intermediate.result, intermediateBefore,
-                        intermediate.simpleName, value => progressed = value);
+                    yield return CraftOneStep(camera, intermediate.index, displayRecipeIndex,
+                        intermediate, false, true, value => progressed = value);
                     if (!progressed)
                     {
                         break;
@@ -537,10 +546,151 @@ internal static class CraftingSequence
         {
             InProgress = false;
             FinalRecipeIndex = -1;
+            InternalCraftCall = false;
             if (camera)
             {
                 camera.selectedRecipe = displayRecipeIndex;
-                camera.RefreshRecipeList();
+                camera.RefreshCurrentlySelectedRecipe();
+                CraftingTweaksUi.NotifyCraftCompleted();
+            }
+        }
+    }
+
+    private static IEnumerator CraftOneStep(PlayerCamera camera, int craftRecipeIndex,
+        int displayRecipeIndex, Recipe recipe, bool allowFavoriteOverride,
+        bool waitForResult, Action<bool> completedCallback)
+    {
+        CraftingTweaksUi.NotifyCraftStarted();
+
+        if (MultiplayerCompat.CanUseCraftRequest)
+        {
+            bool pending;
+            bool accepted = false;
+            string reason = string.Empty;
+            bool started;
+            FavoriteIngredientScope favoriteScope = null;
+
+            try
+            {
+                if (allowFavoriteOverride && FavoriteCraftOverride.IsArmed(recipe))
+                {
+                    favoriteScope = FavoriteIngredientScope.Begin(camera);
+                }
+
+                started = MultiplayerCompat.TryRequestCraft(camera, recipe,
+                    out pending, out accepted, out reason);
+
+                if (started && favoriteScope != null && (pending || accepted))
+                {
+                    FavoriteCraftOverride.Consume(recipe);
+                    CraftingTweaksUi.RefreshRail(camera);
+                }
+            }
+            finally
+            {
+                favoriteScope?.Dispose();
+            }
+
+            if (!started)
+            {
+                bool fallbackProgressed = false;
+                yield return CraftThroughCamera(camera, craftRecipeIndex, displayRecipeIndex,
+                    recipe, waitForResult, value => fallbackProgressed = value);
+                if (fallbackProgressed)
+                {
+                    CraftPlanFailureCache.Clear();
+                }
+
+                completedCallback?.Invoke(fallbackProgressed);
+                yield break;
+            }
+
+            RestoreDisplayRecipe(camera, displayRecipeIndex, craftRecipeIndex);
+
+            float deadline = Time.unscaledTime + CraftStepTimeoutSeconds;
+            while (pending && Time.unscaledTime < deadline)
+            {
+                yield return null;
+                if (!MultiplayerCompat.TryRequestCraft(camera, recipe,
+                        out pending, out accepted, out reason))
+                {
+                    accepted = false;
+                    break;
+                }
+            }
+
+            if (pending)
+            {
+                reason = "timeout";
+                accepted = false;
+            }
+
+            CraftingAvailabilityCache.Invalidate();
+            CraftingTweaksUi.NotifyCraftCompleted();
+            if (accepted)
+            {
+                CraftPlanFailureCache.Clear();
+            }
+
+            if (!accepted)
+            {
+                CraftingTweaksPlugin.Log?.LogWarning(
+                    $"Together rejected craft {recipe.simpleName}: {reason}");
+            }
+
+            completedCallback?.Invoke(accepted);
+            yield break;
+        }
+
+        bool progressed = false;
+        yield return CraftThroughCamera(camera, craftRecipeIndex, displayRecipeIndex,
+            recipe, waitForResult, value => progressed = value);
+        if (progressed)
+        {
+            CraftPlanFailureCache.Clear();
+        }
+
+        completedCallback?.Invoke(progressed);
+    }
+
+    private static IEnumerator CraftThroughCamera(PlayerCamera camera, int craftRecipeIndex,
+        int displayRecipeIndex, Recipe recipe, bool waitForResult, Action<bool> progressedCallback)
+    {
+        float before = CraftingInventory.ResultMetric(camera.body, recipe.result);
+
+        InternalCraftCall = true;
+        try
+        {
+            camera.selectedRecipe = craftRecipeIndex;
+            camera.TryCraft();
+        }
+        finally
+        {
+            InternalCraftCall = false;
+        }
+
+        RestoreDisplayRecipe(camera, displayRecipeIndex, craftRecipeIndex);
+
+        if (!waitForResult)
+        {
+            progressedCallback?.Invoke(true);
+            yield break;
+        }
+
+        yield return WaitForCraftProgress(camera, recipe.result, before, recipe.simpleName,
+            progressedCallback);
+    }
+
+    private static void RestoreDisplayRecipe(PlayerCamera camera, int displayRecipeIndex,
+        int craftRecipeIndex)
+    {
+        if (displayRecipeIndex >= 0 && Recipes.recipes != null &&
+            displayRecipeIndex < Recipes.recipes.Count)
+        {
+            camera.selectedRecipe = displayRecipeIndex;
+            if (displayRecipeIndex != craftRecipeIndex)
+            {
+                camera.RefreshCurrentlySelectedRecipe();
             }
         }
     }
@@ -548,7 +698,7 @@ internal static class CraftingSequence
     private static IEnumerator WaitForCraftProgress(PlayerCamera camera, RecipeResult result,
         float before, string recipeName, Action<bool> progressedCallback = null)
     {
-        float deadline = Time.unscaledTime + 4f;
+        float deadline = Time.unscaledTime + CraftStepTimeoutSeconds;
         bool progressed = CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
         while (!progressed && Time.unscaledTime < deadline)
         {
@@ -559,26 +709,9 @@ internal static class CraftingSequence
         if (!progressed)
         {
             CraftingTweaksPlugin.Log?.LogWarning(
-                $"Component auto-craft stopped after {recipeName}; no result appeared within the multiplayer-safe wait window.");
+                $"Craft stopped after {recipeName}; no result appeared within the multiplayer-safe wait window.");
         }
 
         progressedCallback?.Invoke(progressed);
-    }
-
-    private static void CraftThroughCameraWithoutChangingPage(PlayerCamera camera,
-        int craftRecipeIndex, int displayRecipeIndex)
-    {
-        camera.selectedRecipe = craftRecipeIndex;
-        camera.TryCraft();
-
-        if (displayRecipeIndex >= 0 && Recipes.recipes != null &&
-            displayRecipeIndex < Recipes.recipes.Count)
-        {
-            camera.selectedRecipe = displayRecipeIndex;
-            if (displayRecipeIndex != craftRecipeIndex)
-            {
-                camera.RefreshCurrentlySelectedRecipe();
-            }
-        }
     }
 }
