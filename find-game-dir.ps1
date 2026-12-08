@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
-$gameName = 'Casualties Unknown Demo'
+$gameName = 'Casualties Unknown'
 $steamRoots = New-Object System.Collections.Generic.List[string]
 
 function Add-SteamRoot {

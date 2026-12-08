@@ -16,7 +16,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "kef.casualtiesunknown.craftingtweaks";
     public const string PluginName = "Crafting Tweaks";
-    public const string PluginVersion = "0.2.22";
+    public const string PluginVersion = "0.2.24";
 
     internal static CraftingTweaksPlugin Instance;
     internal static bool IsLoaded;

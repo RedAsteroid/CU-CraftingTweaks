@@ -13,9 +13,9 @@ if not defined GAME_DIR (
 )
 
 if not defined GAME_DIR (
-    echo Could not find Casualties Unknown Demo automatically.
+    echo Could not find Casualties Unknown automatically.
     echo Pass the game folder path as the first argument, or set CASUALTIES_UNKNOWN_DIR.
-    echo Example: build-and-install.bat "D:\SteamLibrary\steamapps\common\Casualties Unknown Demo"
+    echo Example: build-and-install.bat "D:\SteamLibrary\steamapps\common\Casualties Unknown"
     exit /b 1
 )
 
@@ -30,11 +30,18 @@ if not exist "%GAME_DIR%\BepInEx\core\BepInEx.dll" (
     exit /b 1
 )
 
-call "%PROJECT_DIR%..\KefPluginRuntime\build-and-install.bat" "%GAME_DIR%"
+dotnet build "%PROJECT_DIR%CraftingTweaks.csproj" -c Release -p:GameDir="%GAME_DIR%"
 if errorlevel 1 exit /b 1
 
-dotnet build "%PROJECT_DIR%CraftingTweaks.csproj" -c Release -p:GameDir="%GAME_DIR%" -p:BuildProjectReferences=false
-if errorlevel 1 exit /b 1
+if exist "%GAME_DIR%\BepInEx\plugins\CraftingTweaks.dll" (
+    del /f /q "%GAME_DIR%\BepInEx\plugins\CraftingTweaks.dll" >nul 2>&1
+    if exist "%GAME_DIR%\BepInEx\plugins\CraftingTweaks.dll" (
+        echo Could not remove the old root-level CraftingTweaks.dll.
+        echo Close CasualtiesUnknown.exe and rerun this script.
+        exit /b 1
+    )
+    echo Removed old root-level CraftingTweaks.dll to avoid duplicate loading.
+)
 
 set "PLUGIN_DIR=%GAME_DIR%\BepInEx\plugins\CraftingTweaks"
 if not exist "%PLUGIN_DIR%" mkdir "%PLUGIN_DIR%"

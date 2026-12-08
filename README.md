@@ -1,114 +1,192 @@
 # Crafting Tweaks
 
-Independent BepInEx 5 crafting-quality-of-life mod for Casualties Unknown Demo.
+Independent BepInEx 5 crafting quality-of-life mod for **Casualties Unknown
+1.0.2**. The source remains functionally compatible with the demo, but the
+supported build target is the full game.
 
-Requires `KefPluginRuntime.dll`. The installer builds and installs that shared
-runtime first. If the runtime is missing, BepInEx skips the main plugin and a
-small linked dependency-warning plugin logs/shows the issue.
+Version: **0.2.24**
 
-## Included in 0.1.x
+No external plugin runtime is required. The former `KefPluginRuntime.dll`
+dependency has been removed.
 
-- Condition/fill bars beneath the actual items selected for a recipe. If QOL
-  Unknown already supplied a `ConditionBar`, Crafting Tweaks recognizes it and
-  does not draw a duplicate.
-- Craft-available totals beside recipe results and ingredient preview icons,
-  including reachable ground items. Repeated requirements are labeled once as
-  `total available / used by this craft`. Liquid totals are shown in mL.
+## Requirements
+
+- BepInEx 5.4.x for Casualties Unknown
+- Casualties Unknown 1.0.2 (full game)
+
+## Features
+
+### Crafting display
+
+- Condition/fill bars beneath the actual items selected for a recipe.
+  Existing QOL Unknown `ConditionBar` objects are detected and not duplicated.
+- Available totals beside recipe results and ingredient preview icons.
+  - Counts include inventory items and reachable ground items.
+  - Ground items are collected within the game's normal 10 m pickup range and
+    through `Body.DoPickupCheck`.
+  - In a Together session, reach filtering also applies.
+  - Counts use internal item/result IDs, not localized display names.
+  - Result counts are shown to the left of the recipe icon. The original
+    behavior hides zero counts.
+  - Repeated ingredient requirements are labeled once as
+    `available / used by this craft`.
+  - Liquid counts use the container's liquid amount in mL; only the Bio-chem
+    gauge explicitly prints the `mL` unit.
+- Counts update while the panel is open through a lightweight counter refresh;
+  the full recipe list does not need to be rebuilt after every pickup. The
+  counter refresh is skipped during an active craft burst and resumes after the
+  quiet period.
 - A Bio-chem gauge using the game's droplet sprite, liquid color, panel style,
-  and TextMeshPro font. It shows Bio-chem mL in inventory divided by the total
-  capacity of inventory containers that currently hold Bio-chem.
-- An unlimited saved **Favorites** panel to the left of the main crafting panel.
-  Click the heart on a selected recipe to add/remove it. Favorites use a
-  three-wide grid and craft without changing the currently displayed page.
+  and TextMeshPro font. It shows Bio-chem mL in inventory divided by the
+  capacity of inventory containers currently holding Bio-chem.
+
+### Favorites
+
+- Unlimited saved **Favorites** panel to the left of the main crafting panel.
+- Add/remove the selected recipe with the heart button.
+- Three-column grid; clicking a favorite crafts it without changing the
+  currently displayed recipe page.
+- Favorites preserve the game's sprite sizing, add ingredient details to hover
+  text, turn uncraftable recipes monochrome, and gray out recipes above the
+  player's current INT.
+- Legacy `[Quick crafts]` favorites migrate automatically. The old eight-item
+  limit is gone.
+
+### Recipe controls
+
 - The native pin control is relocated into a three-button rail on the right of
   the Info box.
 - The gold star arms one craft of the selected recipe to permit favorited
   ingredients. The override is consumed by that final craft attempt and is
   never active for automatic component crafts.
-- Recursive component auto-crafting for the conservative component family used
-  by QOL Unknown: scrap/wood shapes, nails, wire, casing, rope/string/canvas,
-  processed metals/plastic, Bio-chem, opium, and fat.
-- The recipe list uses that same planner when the crafting screen refreshes:
-  recipes that are craftable through automatic components are sorted with
-  craftable recipes and use the craftable row color.
-- Ingredient text uses the same planner too: direct ingredients keep the green
-  check, missing-but-auto-craftable components show the orange wrench marker,
-  and truly missing inputs keep the red X.
-- Favorites preserve the game's relative sprite sizing, add ingredient details
-  to hover text, turn currently uncraftable recipes monochrome, and gray out recipes
-  above the player's current INT.
-- Optional inventory/liquid-change recipe-list auto-refresh is available via
-  `AutoRefreshCraftingListOnInventoryChange`, but is disabled by default to
-  avoid surprise list rebuilds while the panel is open.
-- Auto-crafting has a config-backed planner mode. `Fast` is the default and
-  caps recursion to reduce crafting-screen and crafting-chain spikes while
-  keeping common two-step component chains. `Full` restores the original deeper
-  recursive planner. Recipe-list rebuilds are suppressed during an auto-craft
-  sequence and refreshed once after the queue completes.
-- Recipe availability has a separate scan backend. `Vanilla` keeps the old
-  per-recipe vanilla-style checks for debugging, `Basic` captures inventory and
-  reachable ground items once per UI refresh, and `HashMap` additionally indexes
-  that shared snapshot by item ID / quality / liquid-container candidates.
-- Recipe row UI creation is time-sliced and pooled. The opening frame builds
-  only `RecipeRowsBuiltPerFrame` rows, then fills the rest over following frames
-  so large recipe sets avoid one huge menu-open spike.
-- While the crafting panel is closed, Crafting Tweaks can also prewarm a small
-  pool of hidden recipe rows so the next open reuses UI objects instead of
-  instantiating a fresh visible page.
-- Reopening the same recipe list can reuse the previous row UI directly when
-  the cached availability generation has not changed. Crafting still invalidates
-  the cache and revalidates through the normal game path.
-- `FastPlannerDepth = 0` disables recursive component planning for profiling,
-  while still allowing direct craftability checks.
-- While the crafting panel is closed, Crafting Tweaks can precompute recipe
-  availability from a main-thread item snapshot on a worker thread. The cached
-  result is used on the next list build if it is fresh enough, but Crafting
-  Tweaks does not rebuild the visible menu when a worker result finishes. The
-  craft button still revalidates through the real game path.
-- A small bulk amount selector on the crafting header repeats the same normal
-  craft path, including Crafting Tweaks component auto-crafts.
+- A bulk amount selector on the crafting header repeats the same normal craft
+  path, including component auto-crafting. Amount range: 1-99.
 
-The planner is a local, independent implementation of QOL Unknown's component
-planning idea: it captures inventory plus reachable ground items into a
-simulation, consumes recipe inputs in order, recursively simulates approved
-component recipes, records the intermediate operations, then executes one
-real game craft at a time and replans from the actual inventory. Chains are
-cycle-checked and depth-limited.
+### Recursive component auto-crafting
 
-## Multiplayer behavior
+The planner captures inventory plus reachable ground items into a simulation,
+consumes recipe inputs in order, recursively simulates approved component
+recipes, records the intermediate operations, then executes one real game craft
+at a time and replans from the actual inventory. Chains are cycle-checked and
+depth-limited.
 
-Every craft is invoked through `PlayerCamera.TryCraft()`:
+The recipe list and ingredient text use the same planner:
+
+- available/craftable-through-components recipes are sorted with craftable recipes;
+- direct ingredients use the green check;
+- missing-but-auto-craftable components use the orange wrench marker;
+- truly missing inputs use the red X.
+
+Planner modes:
+
+- `Fast` (default) caps recursion for low-lag menu refreshes.
+- `Full` enables the deeper planner.
+- `FastPlannerDepth = 0` disables recursive component planning for profiling
+  while keeping direct craftability checks.
+
+### 1.0.2 recipe compatibility
+
+The planner handles full-game ingredient rules:
+
+- `RecipeItem.noMaxCondition`
+- `RecipeItem.ignoredId`
+- `ItemInfo.destroyAtZeroCondition`
+- multiple recipes producing the same result, including both Bio-chem recipes
+
+`noMaxCondition` is read through reflection so the assembly remains safe to
+run against the demo, which does not contain that field.
+
+### Performance
+
+- Recipe row UI creation is time-sliced and pooled.
+- Hidden recipe rows can be prewarmed while the crafting panel is closed.
+- Row UI can be reused when the recipe list key and inventory signature have not
+  changed.
+- Compatibility availability may be precomputed on a worker while the panel is
+  closed. It is disabled during a Together session so sync/reach changes cannot
+  produce stale lists.
+- A successful craft updates existing recipe rows in place. The whole page is
+  rebuilt only when the visible recipe set/query changes.
+- List refresh after a craft is coalesced for a short quiet period. Direct and
+  quick crafts refresh the selected recipe panel immediately; the recipe row
+  list follows after the craft burst. Multi-step sequences update the selected
+  panel when the sequence completes.
+- Repeated failed component planning is cached briefly to avoid running the full
+  planner again when the same recipe is clicked repeatedly without an inventory
+  change.
+- `CraftingAvailabilityCache` uses a main-thread snapshot; the craft button still
+  revalidates through the real game path.
+
+Row ordering is protected by a signature that includes:
+
+- player INT
+- accessible item IDs and conditions
+- favorite state
+- container counts
+- liquid stacks
+- visible recipe set
+- search/category/item filters
+- scan mode and planner depth
+- session state
+
+## Together / multiplayer behavior
+
+Crafting Tweaks binds to Together 5.x at runtime through reflection. The
+following names are used:
+
+- assembly: `CasualtiesMP`
+- state: `Together.Net.IsRunning`
+- reach test: `Together.ItemSync.CheckIfBodyReachThisItem`
+- craft request: `Together.CraftCommit.Request`
+
+The legacy KrokoshaCasualtiesMP 4.x state/reach APIs are also recognized as a
+fallback. Nothing is a compile-time dependency.
+
+When a Together session is active:
 
 1. direct and quick crafts use the normal camera path;
-2. each automatic component is sent as its own normal craft;
-3. the final recipe is sent only after the component result appears locally.
+2. each automatic component is sent as its own craft request;
+3. `CraftCommit.Request` is polled until the receipt arrives;
+4. the final recipe is sent only after the component result is accepted;
+5. a failed component step stops the sequence instead of guessing.
 
-KrokMP already patches this exact method. It gathers the chosen synced item
-IDs, sends the recipe index, validates reach and sufficiency on the server, and
-applies the normal result. Crafting Tweaks does not spawn results, delete
-ingredients, or bypass server validation itself. Clients wait up to four
-seconds for each server-synced intermediate result before continuing; a timeout
-stops the sequence rather than guessing.
+Every step is still invoked through the multiplayer mod's normal craft request
+or camera path.
+Crafting Tweaks does not spawn results, delete ingredients, or bypass server
+validation.
 
-The favorited-item star only changes the local matching scope while the final
-`TryCraft()` call selects its ingredient IDs. It restores every surviving
-favorite immediately afterward. The server still validates those exact item
-IDs against the requested recipe.
+Together requests are allowed up to four seconds per step, matching the
+single-player result wait. The request may still complete after a client-side
+timeout; the next sequence always replans from the real inventory.
 
-QOL Unknown can remain installed for its save system and other non-crafting
-quality-of-life features. Crafting Tweaks removes QOL Unknown's always-on
-vanilla/direct-only recipe-list prefix at runtime, routes QOL Unknown's
-item-filter recipe-list helper through Crafting Tweaks, and unpatches QOL
-Unknown's Bulk Crafting / Crafting Preview modules if they loaded. The QOL
-settings menu marks those two module toggles as superseded by Crafting Tweaks
-with a hover explanation. Duplicate condition bars are suppressed.
+The mod intentionally does **not** apply Together's synced-item filter. Since
+live sync can be unstable, Crafting Tweaks uses reach filtering for local
+planning and leaves final sufficiency/authority to the server.
+
+The favorited-item star only changes local matching scope for the final craft.
+Together clears favourite flags while validating the submitted item IDs, and
+the server still checks those exact IDs.
+
+## QOL Unknown compatibility
+
+QOL Unknown can remain installed for saves and non-crafting features.
+Crafting Tweaks:
+
+- removes QOL's always-on vanilla/direct-only `RefreshRecipeList` prefix;
+- routes QOL's item-filter recipe-list helper through Crafting Tweaks;
+- unpatches QOL Bulk Crafting and Crafting Preview if loaded;
+- marks those settings as superseded in the QOL settings menu;
+- suppresses duplicate condition bars.
+
 `BioChemAutoCraft` is separate and may remain installed.
 
 ## Configuration
 
-The runtime-generated file is:
+Runtime file:
 
-`BepInEx\config\kef.casualtiesunknown.craftingtweaks.cfg`
+```text
+BepInEx\config\kef.casualtiesunknown.craftingtweaks.cfg
+```
 
 ```ini
 [Display]
@@ -138,38 +216,85 @@ CacheRecipeListRowsWhileClosed = true
 SavedRecipes =
 ```
 
-`SavedRecipes` is managed by the heart button and saved immediately. Existing
-`[Quick crafts]` favorites migrate automatically; the old eight-item limit is
-removed.
+`AvailabilityScanMode`:
+
+- `Vanilla` - per-recipe vanilla-style checks for debugging.
+- `Basic` - one inventory/nearby snapshot per UI refresh.
+- `HashMap` - additionally indexes the snapshot by item ID, quality, and
+  liquid-container candidates.
+
+`SavedRecipes` is managed by the heart button and saved immediately.
 
 ## Build and install
+
+> **All game paths shown in this section are example paths.** Replace them with
+> your actual Casualties Unknown installation path. The auto-detection commands
+> do not require a path unless you want to override the detected location.
+
+The supported installer auto-detects the full game through the Steam registry
+or `CASUALTIES_UNKNOWN_DIR`:
 
 ```bat
 build-and-install.bat
 ```
 
-The script installs `KefPluginRuntime.dll` first, then installs
-`CraftingTweaks.dll`.
-
 Or pass the game folder explicitly:
 
 ```bat
-build-and-install.bat "D:\SteamLibrary\steamapps\common\Casualties Unknown Demo"
+build-and-install.bat "D:\Steam\steamapps\common\Casualties Unknown"
 ```
 
-Raw build:
+Manual build also auto-detects the full game through the Steam registry,
+`CASUALTIES_UNKNOWN_DIR`, or a sibling `Casualties Unknown` folder:
 
 ```powershell
-dotnet build .\CraftingTweaks.csproj -c Release -p:GameDir="C:\Program Files (x86)\Steam\steamapps\common\Casualties Unknown Demo"
+dotnet build .\CraftingTweaks.csproj -c Release
 ```
 
-The installer writes:
+Explicit game folder:
 
-`BepInEx\plugins\CraftingTweaks\CraftingTweaks.dll`
+```powershell
+dotnet build .\CraftingTweaks.csproj -c Release -p:GameDir="D:\Steam\steamapps\common\Casualties Unknown"
+```
 
-Manual installs also need:
+Demo compatibility build:
 
-`BepInEx\plugins\KefPluginRuntime.dll`
+```powershell
+dotnet build .\CraftingTweaks.csproj -c Release -p:GameDir="D:\Steam\steamapps\common\Casualties Unknown Demo"
+```
+
+Output:
+
+```text
+bin\Release\netstandard2.1\CraftingTweaks.dll
+```
+
+Install only one copy:
+
+```text
+BepInEx\plugins\CraftingTweaks\CraftingTweaks.dll
+```
+
+No `KefPluginRuntime.dll` is required.
+
+The installer places exactly one copy in
+`BepInEx\plugins\CraftingTweaks\CraftingTweaks.dll` and removes the old root-level
+`BepInEx\plugins\CraftingTweaks.dll` copy if present.
 
 Restart the game after installing. If a later overwrite fails with a
-`user-mapped section` error, close the running game and rerun the installer.
+`user-mapped section` error, close the running game and copy the DLL again.
+
+## Known limitations
+
+- The auto-craft component allowlist is deliberately conservative. Deep chains
+  can still stop when `FastPlannerDepth` is too small or a required intermediate
+  result is not on the allowlist.
+- Together's synced-item filtering is intentionally not applied; the server is
+  the final authority.
+- Multiplayer integration is runtime-reflective. If Together changes its public
+  `CraftCommit.Request` surface, the mod falls back to the normal camera craft
+  path.
+
+## License
+
+MIT
