@@ -16,7 +16,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "kef.casualtiesunknown.craftingtweaks";
     public const string PluginName = "Crafting Tweaks";
-    public const string PluginVersion = "0.2.24";
+    public const string PluginVersion = "0.2.25";
 
     internal static CraftingTweaksPlugin Instance;
     internal static bool IsLoaded;
@@ -469,6 +469,7 @@ internal static class CraftingSequence
         FinalRecipeIndex = finalRecipeIndex;
         int remaining = Mathf.Max(1, requestedAmount);
         int completed = 0;
+        bool inventoryChanged = false;
 
         try
         {
@@ -496,10 +497,12 @@ internal static class CraftingSequence
                         completed++;
                         remaining--;
                         craftedOne = true;
+                        inventoryChanged = true;
                         break;
                     }
 
-                    if (!CraftingTweaksPlugin.ComponentAutoCraft.Value)
+                    if (!CraftingTweaksPlugin.ComponentAutoCraft.Value ||
+                        CraftPlanFailureCache.IsRecent(finalRecipe))
                     {
                         break;
                     }
@@ -523,6 +526,8 @@ internal static class CraftingSequence
                     {
                         break;
                     }
+
+                    inventoryChanged = true;
                 }
 
                 if (!craftedOne)
@@ -547,7 +552,7 @@ internal static class CraftingSequence
             InProgress = false;
             FinalRecipeIndex = -1;
             InternalCraftCall = false;
-            if (camera)
+            if (camera && inventoryChanged)
             {
                 camera.selectedRecipe = displayRecipeIndex;
                 camera.RefreshCurrentlySelectedRecipe();
@@ -560,10 +565,9 @@ internal static class CraftingSequence
         int displayRecipeIndex, Recipe recipe, bool allowFavoriteOverride,
         bool waitForResult, Action<bool> completedCallback)
     {
-        CraftingTweaksUi.NotifyCraftStarted();
-
         if (MultiplayerCompat.CanUseCraftRequest)
         {
+            CraftingTweaksUi.NotifyCraftStarted();
             bool pending;
             bool accepted = false;
             string reason = string.Empty;
@@ -695,14 +699,23 @@ internal static class CraftingSequence
         }
     }
 
+    private const float CraftResultPollIntervalSeconds = 0.1f;
+
     private static IEnumerator WaitForCraftProgress(PlayerCamera camera, RecipeResult result,
         float before, string recipeName, Action<bool> progressedCallback = null)
     {
         float deadline = Time.unscaledTime + CraftStepTimeoutSeconds;
         bool progressed = CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
+        float nextPollAt = Time.unscaledTime + CraftResultPollIntervalSeconds;
         while (!progressed && Time.unscaledTime < deadline)
         {
             yield return null;
+            if (Time.unscaledTime < nextPollAt)
+            {
+                continue;
+            }
+
+            nextPollAt = Time.unscaledTime + CraftResultPollIntervalSeconds;
             progressed = CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
         }
 

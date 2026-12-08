@@ -3,7 +3,7 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>CraftingTweaks</AssemblyName>
     <RootNamespace>CraftingTweaks</RootNamespace>
-    <Version>0.2.24</Version>
+    <Version>0.2.25</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>

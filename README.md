@@ -4,7 +4,7 @@ Independent BepInEx 5 crafting quality-of-life mod for **Casualties Unknown
 1.0.2**. The source remains functionally compatible with the demo, but the
 supported build target is the full game.
 
-Version: **0.2.24**
+Version: **0.2.25**
 
 No external plugin runtime is required. The former `KefPluginRuntime.dll`
 dependency has been removed.
@@ -111,9 +111,18 @@ run against the demo, which does not contain that field.
   quick crafts refresh the selected recipe panel immediately; the recipe row
   list follows after the craft burst. Multi-step sequences update the selected
   panel when the sequence completes.
+- Denied craft attempts consume nothing, so they do not dirty the recipe list.
+  The game's unconditional `RefreshRecipeList` call after `TryCraft` is skipped
+  when the attempt changed no inventory.
+- Deferred row refresh compares the accessibility signature, visible recipe
+  set, filters, and planner settings, and skips the rebuild when none changed.
+- Failed component sequences that craft nothing no longer refresh the selected
+  recipe panel or invalidate the availability cache.
 - Repeated failed component planning is cached briefly to avoid running the full
   planner again when the same recipe is clicked repeatedly without an inventory
   change.
+- Craft-result polling runs at 10 Hz instead of taking a full accessibility
+  snapshot every frame during the result wait.
 - `CraftingAvailabilityCache` uses a main-thread snapshot; the craft button still
   revalidates through the real game path.
 

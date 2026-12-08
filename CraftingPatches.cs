@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using HarmonyLib;
 
 namespace CraftingTweaks;
@@ -35,6 +36,12 @@ internal static class RefreshRecipeListPatch
         __state = false;
         if (CraftingSequence.InProgress)
         {
+            return false;
+        }
+
+        if (CraftingTweaksUi.ShouldSuppressRecipeListRefresh(__instance))
+        {
+            __state = true;
             return false;
         }
 
@@ -86,11 +93,6 @@ internal static class TryCraftPatch
 
         Recipe recipe = Recipes.recipes[__instance.selectedRecipe];
 
-        if (!CraftingSequence.InProgress)
-        {
-            CraftingTweaksUi.NotifyCraftStarted();
-        }
-
         // Calls made by our sequence must flow into vanilla/KrokMP. Only the
         // final recipe is allowed to borrow favorited ingredients.
         if (CraftingSequence.InProgress)
@@ -108,6 +110,8 @@ internal static class TryCraftPatch
                 FavoriteCraftOverride.Consume(recipe);
             }
 
+            CraftingTweaksUi.NotifyCraftAttempt(__instance,
+                CraftingInventory.GetItemsForRecipe(__instance.body, recipe) != null);
             return true;
         }
 
@@ -131,18 +135,20 @@ internal static class TryCraftPatch
                 __state = testScope;
                 FavoriteCraftOverride.Consume(recipe);
                 CraftingTweaksUi.RefreshRail(__instance);
+                CraftingTweaksUi.NotifyCraftAttempt(__instance, true);
                 return true;
             }
 
             testScope.Dispose();
         }
 
-        if (CraftingTweaksPlugin.ComponentAutoCraft.Value &&
-            CraftingInventory.GetItemsForRecipe(__instance.body, recipe) == null)
+        List<Item> directItems = CraftingInventory.GetItemsForRecipe(__instance.body, recipe);
+        if (CraftingTweaksPlugin.ComponentAutoCraft?.Value == true && directItems == null)
         {
             if (CraftPlanFailureCache.IsRecent(recipe))
             {
                 CraftPlanFailureGuard.Mark(recipe);
+                CraftingTweaksUi.NotifyCraftAttempt(__instance, false);
                 return true;
             }
 
@@ -157,10 +163,11 @@ internal static class TryCraftPatch
 
             CraftPlanFailureCache.Mark(recipe);
             CraftPlanFailureGuard.Mark(recipe);
-            CraftingTweaksPlugin.Log?.LogWarning(
+            CraftingTweaksPlugin.Log?.LogDebug(
                 $"Component auto-craft could not plan {recipe.simpleName} from PlayerCamera.TryCraft.");
         }
 
+        CraftingTweaksUi.NotifyCraftAttempt(__instance, directItems != null);
         return true;
     }
 
@@ -168,6 +175,11 @@ internal static class TryCraftPatch
     private static void Postfix(PlayerCamera __instance, FavoriteIngredientScope __state)
     {
         __state?.Dispose();
+        if (!CraftingTweaksUi.ConsumeCraftAttemptChanges(__instance))
+        {
+            return;
+        }
+
         CraftingAvailabilityCache.Invalidate();
         CraftingTweaksUi.NotifyCraftCompleted();
         CraftingTweaksUi.RefreshAfterCraft(__instance);
@@ -238,7 +250,7 @@ internal static class RecipeTryMakePatch
         if (camera == null || firstStep == null)
         {
             CraftPlanFailureCache.Mark(__instance);
-            CraftingTweaksPlugin.Log?.LogWarning(
+            CraftingTweaksPlugin.Log?.LogDebug(
                 $"Component auto-craft could not plan {__instance.simpleName} from Recipe.TryMake.");
             return true;
         }
