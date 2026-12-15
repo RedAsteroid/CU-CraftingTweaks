@@ -79,7 +79,9 @@ internal static class ComponentCraftPlanner
             "scrappanel", "scraptube", "nails", "processedcopper", "bundleofwires",
             "titaniumslab", "titaniumsheet", "titaniumrod", "plasticchunk",
             "biochem", "opium", "fat", "rippeddressing", "bandage",
-            "dressing", "rippable"
+            "dressing", "rippable",
+            // 1.1.0 component chains: charcoal (flare) and stonefruitopen (flammablepowder).
+            "charcoal", "stonefruitopen"
         };
 
     private static readonly Dictionary<string, string[]> PreferredResultsForQuality =

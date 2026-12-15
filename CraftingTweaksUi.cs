@@ -649,12 +649,15 @@ internal static class CraftingTweaksUi
 
     internal static void RefreshAfterCraft(PlayerCamera camera)
     {
-        if (camera == null || CraftingSequence.InProgress)
+        if (camera == null || CraftingSequence.InProgress || Recipes.recipes == null ||
+            camera.selectedRecipe < 0 || camera.selectedRecipe >= Recipes.recipes.Count)
         {
             return;
         }
 
-        RefreshSelectedRecipe(camera);
+        // Rebuild the vanilla preview objects too; RefreshSelectedRecipe alone
+        // only updates counters/text on the pre-craft preview objects.
+        camera.RefreshCurrentlySelectedRecipe();
     }
 
     internal static void TickDeferredRecipeListRefresh(PlayerCamera camera)
@@ -1377,6 +1380,7 @@ internal static class CraftingTweaksUi
 
         camera.recipeListContent.sizeDelta = new Vector2(1f, list.Count * 64f);
         RecipeItemFilterField?.SetValue(camera, null);
+        camera.RefreshCurrentlySelectedRecipe();
         SetRecipeListCache(camera, RecipeListCacheKey(camera, null, selectedCategory, false),
             list.Count, true);
         RememberRecipeListQuery(camera, null);
@@ -1501,15 +1505,19 @@ internal static class CraftingTweaksUi
 
         CraftingInventory.Snapshot snapshot = CraftingInventory.CaptureSnapshot(camera.body);
         HashSet<string> labeledRequirements = new HashSet<string>();
-        for (int i = 0; i < previews.Count && i < visible.Count; i++)
+        int visibleIndex = 0;
+        for (int i = 0; i < previews.Count && visibleIndex < visible.Count; i++)
         {
             GameObject preview = previews[i];
-            if (preview == null)
+            if (preview == null || IsContainerPreview(preview))
             {
                 continue;
             }
 
-            (RecipeItem ingredient, Item item) = visible[i];
+            GameObject containerPreview = FindFollowingContainerPreview(previews, i);
+            RecipeItem ingredient;
+            Item item;
+            (ingredient, item) = visible[visibleIndex++];
             if (CraftingTweaksPlugin.ConditionBars.Value &&
                 preview.transform.Find("ConditionBar") == null &&
                 preview.transform.Find(ConditionBarName) == null)
@@ -1536,6 +1544,8 @@ internal static class CraftingTweaksUi
                 rect.sizeDelta = new Vector2(80f, 22f);
             }
 
+            PositionIngredientCounter(preview, containerPreview, counter);
+
             string requirementKey = CraftingInventory.RequirementKey(ingredient);
             if (!labeledRequirements.Add(requirementKey))
             {
@@ -1550,6 +1560,59 @@ internal static class CraftingTweaksUi
             counter.text = $"({FormatAmount(available)}/{FormatAmount(used)})";
             counter.color = Color.white;
         }
+    }
+
+    private static bool IsContainerPreview(GameObject preview)
+    {
+        return preview != null &&
+               preview.name.StartsWith("RecipeContainerPreview", StringComparison.Ordinal);
+    }
+
+    private static GameObject FindFollowingContainerPreview(List<GameObject> previews, int previewIndex)
+    {
+        if (previews == null)
+        {
+            return null;
+        }
+
+        for (int next = previewIndex + 1; next < previews.Count; next++)
+        {
+            GameObject candidate = previews[next];
+            if (candidate == null)
+            {
+                continue;
+            }
+
+            return IsContainerPreview(candidate) ? candidate : null;
+        }
+
+        return null;
+    }
+
+    private static void PositionIngredientCounter(GameObject preview, GameObject containerPreview,
+        TextMeshProUGUI counter)
+    {
+        if (counter == null)
+        {
+            return;
+        }
+
+        if (containerPreview != null &&
+            preview != null &&
+            preview.TryGetComponent(out RectTransform previewRect) &&
+            containerPreview.TryGetComponent(out RectTransform containerRect) &&
+            previewRect.rect.width > 0f &&
+            containerRect.rect.width > 0f &&
+            Mathf.Abs(containerRect.anchoredPosition.x - previewRect.anchoredPosition.x) > 0.01f)
+        {
+            float containerLeft = containerRect.anchoredPosition.x - previewRect.anchoredPosition.x +
+                                  containerRect.rect.xMin;
+            float offsetX = containerLeft - 5f - previewRect.rect.xMin;
+            counter.rectTransform.anchoredPosition = new Vector2(offsetX, 0f);
+            return;
+        }
+
+        counter.rectTransform.anchoredPosition = new Vector2(containerPreview != null ? -45f : -5f, 0f);
     }
 
     private static void RefreshIngredientText(PlayerCamera camera, Recipe recipe)

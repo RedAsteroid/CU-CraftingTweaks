@@ -16,7 +16,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "kef.casualtiesunknown.craftingtweaks";
     public const string PluginName = "Crafting Tweaks";
-    public const string PluginVersion = "0.2.25";
+    public const string PluginVersion = "0.2.26";
 
     internal static CraftingTweaksPlugin Instance;
     internal static bool IsLoaded;
@@ -49,6 +49,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
     {
         Instance = this;
         Log = Logger;
+        QolUnknownCompatibility.DisableQolCraftingModulesEarly(Logger);
 
         ConditionBars = Config.Bind("Display", "IngredientConditionBars", true,
             "Show the condition/fill bar beneath each selected crafting ingredient.");

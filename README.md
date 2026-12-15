@@ -1,10 +1,10 @@
 # Crafting Tweaks
 
 Independent BepInEx 5 crafting quality-of-life mod for **Casualties Unknown
-1.0.2**. The source remains functionally compatible with the demo, but the
+1.1.0**. The source remains functionally compatible with the demo, but the
 supported build target is the full game.
 
-Version: **0.2.25**
+Version: **0.2.26**
 
 No external plugin runtime is required. The former `KefPluginRuntime.dll`
 dependency has been removed.
@@ -12,7 +12,34 @@ dependency has been removed.
 ## Requirements
 
 - BepInEx 5.4.x for Casualties Unknown
-- Casualties Unknown 1.0.2 (full game)
+- Casualties Unknown 1.1.0 (full game)
+
+## Changes in 0.2.26
+
+- Adapted the crafting UI and planner to Casualties Unknown 1.1.0:
+  - handles 1.1.0 `RecipeContainerPreview` container icons beside ingredient
+    previews without adding condition bars or counters to container icons and
+    without overlapping the counter text;
+  - rebuilds the selected recipe preview objects immediately after a successful
+    craft, so ingredient previews no longer lag behind the updated inventory;
+  - added the 1.1.0 component chains `charcoal` (used by `flare`) and
+    `stonefruitopen` (used by `flammablepowder`) to recursive component
+    auto-crafting.
+- Updated QOL Unknown compatibility for 1.1.8:
+  - removes both the new and legacy QOL `RefreshRecipeList` prefix owners;
+  - disables and marks as superseded Bulk Crafting, Crafting Preview, and
+    Additional Recipe Options (`qol_craft_uncrafted`), including their
+    ingredient-lookup, favourite, and uncrafted-filter patches;
+  - disables QOL crafting modules before QOL initializes and updates QOL's
+    module cache when QOL is already loaded.
+- Keeps runtime-reflection compatibility with Together 5.5.9: the
+  `CasualtiesMP` assembly, `Together.Net.IsRunning`,
+  `Together.ItemSync.CheckIfBodyReachThisItem`, and
+  `Together.CraftCommit.Request` surface are unchanged.
+- Includes the 0.2.25 performance changes: denied crafts skip recipe list
+  refresh and cache invalidation, deferred rebuilds skip unchanged accessibility
+  state, failed sequences are cheaper, result polling runs at 10 Hz, and
+  temporary counter debug logging is removed.
 
 ## Features
 
@@ -32,6 +59,11 @@ dependency has been removed.
     `available / used by this craft`.
   - Liquid counts use the container's liquid amount in mL; only the Bio-chem
     gauge explicitly prints the `mL` unit.
+  - 1.1.0 container icons (`RecipeContainerPreview`) next to ingredient
+    previews are preserved, excluded from condition/counter decoration, and
+    counters are offset to the left of the container icon when present.
+  - Ingredient preview objects are rebuilt immediately after a craft instead of
+    waiting for the next recipe selection or full list refresh.
 - Counts update while the panel is open through a lightweight counter refresh;
   the full recipe list does not need to be rebuilt after every pickup. The
   counter refresh is skipped during an active craft burst and resumes after the
@@ -84,7 +116,7 @@ Planner modes:
 - `FastPlannerDepth = 0` disables recursive component planning for profiling
   while keeping direct craftability checks.
 
-### 1.0.2 recipe compatibility
+### Full-game recipe compatibility
 
 The planner handles full-game ingredient rules:
 
@@ -92,9 +124,14 @@ The planner handles full-game ingredient rules:
 - `RecipeItem.ignoredId`
 - `ItemInfo.destroyAtZeroCondition`
 - multiple recipes producing the same result, including both Bio-chem recipes
+- 1.1.0 recipes dynamically discovered from `Recipes.recipes`, including
+  `flare`, `cookedanimalflesh`, and `stonefruitopen`
+- 1.1.0 auto-craft chains: `charcoal` for `flare` and `stonefruitopen` for
+  `flammablepowder`
 
 `noMaxCondition` is read through reflection so the assembly remains safe to
-run against the demo, which does not contain that field.
+run against the demo, which does not contain that field. Recipe definitions,
+recipe counts, and result IDs are not hardcoded to a specific game version.
 
 ### Performance
 
@@ -108,9 +145,11 @@ run against the demo, which does not contain that field.
 - A successful craft updates existing recipe rows in place. The whole page is
   rebuilt only when the visible recipe set/query changes.
 - List refresh after a craft is coalesced for a short quiet period. Direct and
-  quick crafts refresh the selected recipe panel immediately; the recipe row
-  list follows after the craft burst. Multi-step sequences update the selected
-  panel when the sequence completes.
+  quick crafts refresh the selected recipe panel immediately (including
+  rebuilding vanilla ingredient/container preview objects); the recipe row list
+  follows after the craft burst. Multi-step sequences update the selected panel
+  when the sequence completes. The deferred incremental list refresh also
+  refreshes the selected recipe previews to prevent stale ingredient icons.
 - Denied craft attempts consume nothing, so they do not dirty the recipe list.
   The game's unconditional `RefreshRecipeList` call after `TryCraft` is skipped
   when the attempt changed no inventory.
@@ -141,7 +180,8 @@ Row ordering is protected by a signature that includes:
 ## Together / multiplayer behavior
 
 Crafting Tweaks binds to Together 5.x at runtime through reflection. The
-following names are used:
+Together 5.5.9 crafting API surface is unchanged from the earlier 5.5.x
+versions. The following names are used:
 
 - assembly: `CasualtiesMP`
 - state: `Together.Net.IsRunning`
@@ -179,11 +219,19 @@ the server still checks those exact IDs.
 ## QOL Unknown compatibility
 
 QOL Unknown can remain installed for saves and non-crafting features.
-Crafting Tweaks:
+Crafting Tweaks is compatible with QOL Unknown 1.1.8 and:
 
-- removes QOL's always-on vanilla/direct-only `RefreshRecipeList` prefix;
-- routes QOL's item-filter recipe-list helper through Crafting Tweaks;
-- unpatches QOL Bulk Crafting and Crafting Preview if loaded;
+- removes QOL's `RefreshRecipeList` prefix for both the 1.1.8 owner
+  (`org.bepinex.plugins.qol.misc.recipefilter`) and the legacy owner
+  (`org.bepinex.plugins.qol.misc`);
+- routes QOL's item-filter recipe-list helper (`RefreshRecipeListForItem`)
+  through Crafting Tweaks;
+- disables and unpatches QOL Bulk Crafting, Crafting Preview, and Additional
+  Recipe Options (`qol_craft_uncrafted`) if loaded, including the preview
+  module's ingredient-lookup, favourite-bookmark, and uncrafted-filter patches;
+- disables QOL crafting modules early (`PlayerPrefs` before QOL initializes,
+  plus `QoLModuleManager` cache updates if QOL is already loaded) so QOL does
+  not build its own crafting UI or recipe list;
 - marks those settings as superseded in the QOL settings menu;
 - suppresses duplicate condition bars.
 
@@ -303,6 +351,8 @@ Restart the game after installing. If a later overwrite fails with a
 - Multiplayer integration is runtime-reflective. If Together changes its public
   `CraftCommit.Request` surface, the mod falls back to the normal camera craft
   path.
+- Pinned recipe ingredient text uses the game's condensed format; Crafting
+  Tweaks auto-craft markers are shown in the selected recipe panel.
 
 ## License
 

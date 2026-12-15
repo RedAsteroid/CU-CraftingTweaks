@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Linq;
 using System.Reflection;
 using BepInEx.Logging;
@@ -11,11 +12,47 @@ namespace CraftingTweaks;
 
 internal static class QolUnknownCompatibility
 {
-    private const string QolMiscOwner = "org.bepinex.plugins.qol.misc";
     private const string QolBulkOwner = "org.bepinex.plugins.qol.bulkcrafting";
     private const string QolPreviewOwner = "org.bepinex.plugins.qol.craftingpreview";
+    private const string QolIngredientLookupOwner = "org.bepinex.plugins.qol.ingredientlookup";
+    private const string QolCraftFavouritesOwner = "org.bepinex.plugins.qol.craftfavourites";
+    private const string QolUncraftedFilterOwner = "org.bepinex.plugins.qol.uncraftedfilter";
     private const string BulkModuleId = "qol_craft_bulk";
     private const string PreviewModuleId = "qol_ui_preview";
+    private const string AdditionalRecipeOptionsModuleId = "qol_craft_uncrafted";
+
+    private static readonly string[] QolRecipeListPrefixOwners =
+    {
+        "org.bepinex.plugins.qol.misc.recipefilter",
+        "org.bepinex.plugins.qol.misc"
+    };
+
+    private static readonly string[] DisabledModuleIds =
+    {
+        BulkModuleId,
+        PreviewModuleId,
+        AdditionalRecipeOptionsModuleId
+    };
+
+    private static readonly string[] DisabledHarmonyOwners =
+    {
+        QolBulkOwner,
+        QolPreviewOwner,
+        QolIngredientLookupOwner,
+        QolCraftFavouritesOwner,
+        QolUncraftedFilterOwner
+    };
+
+    internal static void DisableQolCraftingModulesEarly(ManualLogSource logger = null)
+    {
+        foreach (string moduleId in DisabledModuleIds)
+        {
+            PlayerPrefs.SetInt(moduleId, 0);
+        }
+
+        PlayerPrefs.Save();
+        UpdateLoadedQolModules(logger);
+    }
 
     internal static void Apply(Harmony harmony, ManualLogSource logger)
     {
@@ -24,7 +61,7 @@ internal static class QolUnknownCompatibility
             return;
         }
 
-        DisableQolCraftingModules(harmony, logger);
+        DisableQolCraftingModules(logger);
 
         Type recipeFilterPatch = FindQolType("QoL_Unknown.RecipeFilterPatch");
         if (recipeFilterPatch == null)
@@ -36,11 +73,20 @@ internal static class QolUnknownCompatibility
         if (refreshRecipeList != null)
         {
             Patches patches = Harmony.GetPatchInfo(refreshRecipeList);
-            bool hasQolPrefix = patches?.Prefixes.Any(patch => patch.owner == QolMiscOwner) == true;
-            if (hasQolPrefix)
+            if (patches != null)
             {
-                harmony.Unpatch(refreshRecipeList, HarmonyPatchType.Prefix, QolMiscOwner);
-                logger?.LogInfo("QOL Unknown compatibility: removed its vanilla/direct-only RefreshRecipeList prefix; Crafting Tweaks owns the recipe list.");
+                foreach (string owner in QolRecipeListPrefixOwners)
+                {
+                    bool hasQolPrefix = patches.Prefixes.Any(patch => patch.owner == owner);
+                    if (!hasQolPrefix)
+                    {
+                        continue;
+                    }
+
+                    harmony.Unpatch(refreshRecipeList, HarmonyPatchType.Prefix, owner);
+                    logger?.LogInfo(
+                        $"QOL Unknown compatibility: removed its vanilla/direct-only RefreshRecipeList prefix ({owner}); Crafting Tweaks owns the recipe list.");
+                }
             }
         }
 
@@ -71,15 +117,55 @@ internal static class QolUnknownCompatibility
         PatchQolSettingsMenu(harmony, logger);
     }
 
-    private static void DisableQolCraftingModules(Harmony harmony, ManualLogSource logger)
+    private static void DisableQolCraftingModules(ManualLogSource logger)
     {
-        PlayerPrefs.SetInt(BulkModuleId, 0);
-        PlayerPrefs.SetInt(PreviewModuleId, 0);
-        PlayerPrefs.Save();
+        DisableQolCraftingModulesEarly(logger);
+        foreach (string owner in DisabledHarmonyOwners)
+        {
+            Harmony.UnpatchID(owner);
+        }
 
-        Harmony.UnpatchID(QolBulkOwner);
-        Harmony.UnpatchID(QolPreviewOwner);
-        logger?.LogInfo("QOL Unknown compatibility: disabled QOL Bulk Crafting and Crafting Preview modules; Crafting Tweaks supersedes them.");
+        logger?.LogInfo(
+            "QOL Unknown compatibility: disabled QOL Bulk Crafting, Crafting Preview, and Additional Recipe Options modules; Crafting Tweaks supersedes them.");
+    }
+
+    private static void UpdateLoadedQolModules(ManualLogSource logger)
+    {
+        Type moduleManager = FindQolType("QoL_Unknown.QoLModuleManager");
+        if (moduleManager == null)
+        {
+            return;
+        }
+
+        try
+        {
+            MethodInfo setEnabled = moduleManager.GetMethod("SetEnabled",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                binder: null,
+                types: new[] { typeof(string), typeof(bool) },
+                modifiers: null);
+            if (setEnabled != null)
+            {
+                foreach (string moduleId in DisabledModuleIds)
+                {
+                    setEnabled.Invoke(null, new object[] { moduleId, false });
+                }
+
+                return;
+            }
+
+            FieldInfo cacheField = moduleManager.GetField("EnabledCache",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            if (cacheField?.GetValue(null) is IDictionary cache)
+            {
+                cache.Clear();
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                $"QOL Unknown compatibility: could not update loaded QoL module state immediately: {ex.Message}");
+        }
     }
 
     private static void PatchQolSettingsMenu(Harmony harmony, ManualLogSource logger)
@@ -156,6 +242,8 @@ internal static class QolUnknownCompatibility
             "QOL Unknown's bulk crafting is disabled because Crafting Tweaks owns the crafting list and craft execution path. Use Crafting Tweaks' +/- amount control in the crafting panel instead.");
         ApplyDisabledCraftingRow(optionsList, PreviewModuleId, "Crafting Preview",
             "QOL Unknown's crafting preview is disabled because Crafting Tweaks supplies the preview bars, ingredient markers, counters, and auto-craft-aware display.");
+        ApplyDisabledCraftingRow(optionsList, AdditionalRecipeOptionsModuleId, "Additional Recipe Options",
+            "QOL Unknown's Additional Recipe Options module is disabled because Crafting Tweaks owns crafting favorites and recipe list behavior. Use Crafting Tweaks' Favorites panel and heart button instead.");
     }
 
     private static void ApplyDisabledCraftingRow(GameObject optionsList, string moduleId,
