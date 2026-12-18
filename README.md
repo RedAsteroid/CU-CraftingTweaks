@@ -4,7 +4,7 @@ Independent BepInEx 5 crafting quality-of-life mod for **Casualties Unknown
 1.1.0**. The source remains functionally compatible with the demo, but the
 supported build target is the full game.
 
-Version: **0.2.26**
+Version: **0.2.27**
 
 No external plugin runtime is required. The former `KefPluginRuntime.dll`
 dependency has been removed.
@@ -13,6 +13,35 @@ dependency has been removed.
 
 - BepInEx 5.4.x for Casualties Unknown
 - Casualties Unknown 1.1.0 (full game)
+
+## Changes in 0.2.27
+
+- Updated QOL Unknown compatibility for 1.1.9:
+  - adds `org.bepinex.plugins.qol.pinnedrecipe` to the unpatch list so the
+    pinned-recipe HUD patch cannot remain active when QOL loaded before
+    Crafting Tweaks;
+  - marks Additional Recipe Options (`qol.game.additionalrecipes`) as
+    superseded and non-interactive in QOL's ModOptions `SettingsMenu` (QOL
+    1.1.9 hides its legacy Geofruit row; older QOL builds that still expose it
+    remain supported).
+- Matches QOL Unknown 1.1.9's crafted-result placement: bullets spawned by
+  `RecipeResult.SpawnResult` go into the crafter's bandolier when it can hold
+  them. Together's runtime `PlayerCamera_TryCraft_MultiplayerPatch.RecipeResult_SpawnResult` copy is also hooked so placement works globally in host/client sessions.
+- Stabilized multiplayer bulk/recursive crafting requests:
+  - waits for any outstanding Together `CraftCommit.Request` to settle before
+    starting a new sequence;
+  - waits for Together's patched `Recipe.GetItemsForRecipe()` before sending
+    each step, with a synchronous favorite-override readiness check;
+  - uses a single shared `15s + ping * 0.008s` QOL-style deadline per step
+    (capped at 60s, covering readiness and receipt waits) with
+    `Time.realtimeSinceStartup` timing and QOL timeout alerts, and distinguishes
+    local precheck, server receipt, polling, and timeout failures in logs;
+  - in a multiplayer session, clicking Craft again during an active sequence
+    cancels the remaining steps and alerts that an already-sent craft may still
+    finish (QOL-style cancel); single-player clicks keep the original Deny sound;
+  - suppresses Together's duplicate `CraftCommit.TryClick` after Crafting Tweaks
+    handles a bulk/recursive/cancel click, preventing spurious missing-material
+    alerts and duplicate craft attempts.
 
 ## Changes in 0.2.26
 
@@ -93,6 +122,9 @@ dependency has been removed.
   never active for automatic component crafts.
 - A bulk amount selector on the crafting header repeats the same normal craft
   path, including component auto-crafting. Amount range: 1-99.
+- Crafted bullets route into the equipped bandolier when it can hold them,
+  matching QOL Unknown 1.1.9's default crafting result placement. This applies
+  globally in single-player and Together host/client sessions.
 
 ### Recursive component auto-crafting
 
@@ -187,6 +219,8 @@ versions. The following names are used:
 - state: `Together.Net.IsRunning`
 - reach test: `Together.ItemSync.CheckIfBodyReachThisItem`
 - craft request: `Together.CraftCommit.Request`
+- request state/ping: `Together.CraftCommit._stepOpen`,
+  `Together.ClientMain.LOCAL_PING`
 
 The legacy KrokoshaCasualtiesMP 4.x state/reach APIs are also recognized as a
 fallback. Nothing is a compile-time dependency.
@@ -194,23 +228,29 @@ fallback. Nothing is a compile-time dependency.
 When a Together session is active:
 
 1. direct and quick crafts use the normal camera path;
-2. each automatic component is sent as its own craft request;
-3. `CraftCommit.Request` is polled until the receipt arrives;
-4. the final recipe is sent only after the component result is accepted;
-5. a failed component step stops the sequence instead of guessing.
+2. a new bulk/recursive sequence first waits for any outstanding
+   `CraftCommit.Request` to settle;
+3. each automatic component waits for Together's patched
+   `Recipe.GetItemsForRecipe()` to confirm synced/reachable/reserved
+   ingredients before its request is sent;
+4. `CraftCommit.Request` is polled until the receipt arrives;
+5. the final recipe is sent only after the component result is accepted;
+6. a failed component step stops the sequence instead of guessing.
 
 Every step is still invoked through the multiplayer mod's normal craft request
 or camera path.
 Crafting Tweaks does not spawn results, delete ingredients, or bypass server
 validation.
 
-Together requests are allowed up to four seconds per step, matching the
-single-player result wait. The request may still complete after a client-side
-timeout; the next sequence always replans from the real inventory.
+Together request waits use a `15s + ping * 0.008s` window capped at 60s; the
+single-player result wait remains four seconds. The request may still complete after a
+client-side timeout; the next sequence drains the outstanding request before
+starting and replans from the real inventory.
 
-The mod intentionally does **not** apply Together's synced-item filter. Since
-live sync can be unstable, Crafting Tweaks uses reach filtering for local
-planning and leaves final sufficiency/authority to the server.
+Local recipe-list planning still uses reach filtering rather than pre-filtering
+the UI snapshot, but execution gates each step through Together's patched
+`Recipe.GetItemsForRecipe()` so synced and reserved ingredients are honored
+before sending a request.
 
 The favorited-item star only changes local matching scope for the final craft.
 Together clears favourite flags while validating the submitted item IDs, and
@@ -219,21 +259,29 @@ the server still checks those exact IDs.
 ## QOL Unknown compatibility
 
 QOL Unknown can remain installed for saves and non-crafting features.
-Crafting Tweaks is compatible with QOL Unknown 1.1.8 and:
+Crafting Tweaks is compatible with QOL Unknown 1.1.9 and:
 
-- removes QOL's `RefreshRecipeList` prefix for both the 1.1.8 owner
+- removes QOL's `RefreshRecipeList` prefix for both the current owner
   (`org.bepinex.plugins.qol.misc.recipefilter`) and the legacy owner
   (`org.bepinex.plugins.qol.misc`);
 - routes QOL's item-filter recipe-list helper (`RefreshRecipeListForItem`)
   through Crafting Tweaks;
 - disables and unpatches QOL Bulk Crafting, Crafting Preview, and Additional
   Recipe Options (`qol_craft_uncrafted`) if loaded, including the preview
-  module's ingredient-lookup, favourite-bookmark, and uncrafted-filter patches;
+  module's ingredient-lookup, favourite-bookmark, and uncrafted-filter patches
+  and the 1.1.9 pinned-recipe HUD patch
+  (`org.bepinex.plugins.qol.pinnedrecipe`);
 - disables QOL crafting modules early (`PlayerPrefs` before QOL initializes,
   plus `QoLModuleManager` cache updates if QOL is already loaded) so QOL does
   not build its own crafting UI or recipe list;
-- marks those settings as superseded in the QOL settings menu;
+- marks QOL Bulk Crafting and Crafting Preview in the Geofruit settings list as
+  superseded, and marks Additional Recipe Options (`qol.game.additionalrecipes`)
+  in QOL's ModOptions `SettingsMenu` tabs (plus the legacy Geofruit row for
+  older QOL builds that still expose it);
 - suppresses duplicate condition bars.
+
+Crafting Tweaks also takes over QOL 1.1.9's crafted-result placement so bullets
+go into the equipped bandolier when it can hold them.
 
 `BioChemAutoCraft` is separate and may remain installed.
 

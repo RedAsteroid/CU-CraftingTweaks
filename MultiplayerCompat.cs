@@ -16,6 +16,7 @@ internal static class MultiplayerCompat
     private const string TogetherStateMember = "IsRunning";
     private const string TogetherItemSyncType = "Together.ItemSync";
     private const string TogetherCraftCommitType = "Together.CraftCommit";
+    private const string TogetherClientMainType = "Together.ClientMain";
     private const string TogetherDisplayName = "Together";
 
     private const string LegacyAssembly = "KrokoshaCasualtiesMP";
@@ -27,6 +28,8 @@ internal static class MultiplayerCompat
     private const float BindRetrySeconds = 2f;
     private const float SessionProbeSeconds = 0.5f;
     private const float ReachMaxDistance = 20f;
+    private const float DefaultCraftWaitSeconds = 15f;
+    private const float MaxCraftWaitSeconds = 60f;
 
     private static bool bound;
     private static bool bindFailureLogged;
@@ -42,6 +45,8 @@ internal static class MultiplayerCompat
     private static FieldInfo requestPendingField;
     private static FieldInfo requestAcceptedField;
     private static FieldInfo requestReasonField;
+    private static FieldInfo requestOutstandingField;
+    private static FieldInfo clientPingField;
 
     private static float nextSessionProbeAt = -999f;
     private static bool sessionActive;
@@ -119,6 +124,64 @@ internal static class MultiplayerCompat
                    requestAcceptedField != null &&
                    IsSessionActive;
         }
+    }
+
+    /// <summary>
+    /// True while Together's CraftCommit.Request has an open attempt. The
+    /// attempt is cleared by polling Request again, not by merely reading this
+    /// field. Fails open when Together does not expose the field.
+    /// </summary>
+    internal static bool IsRequestOutstanding
+    {
+        get
+        {
+            EnsureBound();
+            if (requestOutstandingField == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                return requestOutstandingField.GetValue(null) is bool outstanding && outstanding;
+            }
+            catch (Exception exception)
+            {
+                requestOutstandingField = null;
+                CraftingTweaksPlugin.Log?.LogDebug(
+                    $"[Multiplayer] {backendName} outstanding-request probe failed: {exception.Message}");
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Matches QOL Unknown's multiplayer craft wait window: a 15 second base
+    /// plus a small ping allowance, capped at 60 seconds so an invalid or
+    /// extreme local ping value cannot block crafting indefinitely.
+    /// </summary>
+    internal static float GetCraftWaitSeconds()
+    {
+        EnsureBound();
+        float pingMs = 0f;
+        if (clientPingField != null)
+        {
+            try
+            {
+                if (clientPingField.GetValue(null) is int ping && ping > 0)
+                {
+                    pingMs = ping;
+                }
+            }
+            catch (Exception exception)
+            {
+                clientPingField = null;
+                CraftingTweaksPlugin.Log?.LogDebug(
+                    $"[Multiplayer] {backendName} ping probe failed: {exception.Message}");
+            }
+        }
+
+        return Mathf.Min(MaxCraftWaitSeconds, DefaultCraftWaitSeconds + pingMs * 0.008f);
     }
 
     /// <summary>
@@ -222,11 +285,30 @@ internal static class MultiplayerCompat
             FieldInfo pendingField = null;
             FieldInfo acceptedField = null;
             FieldInfo reasonField = null;
+            FieldInfo outstandingField = null;
             if (!string.IsNullOrEmpty(craftCommitTypeName))
             {
                 Type craftCommitType = assembly.GetType(craftCommitTypeName, throwOnError: false);
                 BindCraftRequest(craftCommitType, out craftRequest, out pendingField,
                     out acceptedField, out reasonField);
+                outstandingField = craftCommitType?.GetField("_stepOpen",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (outstandingField != null && outstandingField.FieldType != typeof(bool))
+                {
+                    outstandingField = null;
+                }
+            }
+
+            FieldInfo pingField = null;
+            if (string.Equals(assemblyName, TogetherAssembly, StringComparison.Ordinal))
+            {
+                Type clientMainType = assembly.GetType(TogetherClientMainType, throwOnError: false);
+                pingField = clientMainType?.GetField("LOCAL_PING",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (pingField != null && pingField.FieldType != typeof(int))
+                {
+                    pingField = null;
+                }
             }
 
             backendName = displayName;
@@ -237,13 +319,16 @@ internal static class MultiplayerCompat
             requestPendingField = pendingField;
             requestAcceptedField = acceptedField;
             requestReasonField = reasonField;
+            requestOutstandingField = outstandingField;
+            clientPingField = pingField;
             reachFailures = 0;
             nextSessionProbeAt = -999f;
             bound = true;
 
             CraftingTweaksPlugin.Log?.LogInfo(
                 $"[Multiplayer] Using {displayName} ({assemblyName} {assembly.GetName().Version}); " +
-                $"reach-aware={reach != null}, craft-request={craftRequest != null}.");
+                $"reach-aware={reach != null}, craft-request={craftRequest != null}, " +
+                $"request-state={outstandingField != null}, ping={pingField != null}.");
             return true;
         }
         catch (Exception exception)

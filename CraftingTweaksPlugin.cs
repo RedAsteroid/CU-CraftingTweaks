@@ -16,11 +16,12 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "kef.casualtiesunknown.craftingtweaks";
     public const string PluginName = "Crafting Tweaks";
-    public const string PluginVersion = "0.2.26";
+    public const string PluginVersion = "0.2.27";
 
     internal static CraftingTweaksPlugin Instance;
     internal static bool IsLoaded;
     internal static ManualLogSource Log;
+    internal static bool SuppressTogetherTryClick;
     internal static ConfigEntry<bool> ConditionBars;
     internal static ConfigEntry<bool> InventoryCounters;
     internal static ConfigEntry<bool> ComponentAutoCraft;
@@ -44,6 +45,10 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
     private float nextUiRefresh;
     private float nextAvailabilityRefresh;
     private string lastAvailabilitySignature;
+    private const float TogetherCompatibilityRetryIntervalSeconds = 1f;
+    private const float TogetherCompatibilityRetryWindowSeconds = 15f;
+    private float nextTogetherCompatibilityRetryAt;
+    private float togetherCompatibilityRetryDeadline;
 
     private void Awake()
     {
@@ -108,6 +113,10 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 
         harmony = new Harmony(PluginGuid);
         harmony.PatchAll();
+        togetherCompatibilityRetryDeadline =
+            Time.realtimeSinceStartup + TogetherCompatibilityRetryWindowSeconds;
+        TryApplyCompatibilityPatch("Together craft spawn", TogetherCraftSpawnCompatibility.Apply);
+        TryApplyCompatibilityPatch("Together TryCraft click", TogetherCraftClickCompatibility.Apply);
         IsLoaded = true;
         CraftingTweaksRuntime.Initialize(RuntimeUpdate);
         Logger.LogInfo($"{PluginName} {PluginVersion} loaded. Recursive component auto-craft: {ComponentAutoCraft.Value}. Availability scan: {ScanMode}. Planner mode: {AutoCraftPlannerMode.Value} depth {PlannerMaxDepth}.");
@@ -162,10 +171,57 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
         // Other plugins load after this one. Waiting one frame reports the
         // real final ordering rather than the partial order during Awake.
         yield return null;
-        QolUnknownCompatibility.Apply(harmony, Logger);
+        TryApplyCompatibilityPatch("QoL Unknown", QolUnknownCompatibility.Apply);
+        TryApplyCompatibilityPatch("Together craft spawn", TogetherCraftSpawnCompatibility.Apply);
+        TryApplyCompatibilityPatch("Together TryCraft click", TogetherCraftClickCompatibility.Apply);
         LogPatchOrder(typeof(PlayerCamera), "RefreshRecipeList");
         LogPatchOrder(typeof(PlayerCamera), "TryCraft");
         LogPatchOrder(typeof(Recipe), "TryMake");
+    }
+
+    private void TryApplyCompatibilityPatch(string name, Action<Harmony, ManualLogSource> apply)
+    {
+        try
+        {
+            apply?.Invoke(harmony, Logger);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(
+                $"Failed to apply compatibility patch '{name}': {ex}");
+        }
+    }
+
+    private void TryApplyPendingTogetherCompatibility()
+    {
+        if (TogetherCraftSpawnCompatibility.Applied && TogetherCraftClickCompatibility.Applied)
+        {
+            return;
+        }
+
+        float now = Time.realtimeSinceStartup;
+        if (togetherCompatibilityRetryDeadline <= 0f)
+        {
+            togetherCompatibilityRetryDeadline =
+                now + TogetherCompatibilityRetryWindowSeconds;
+        }
+
+        if (now >= togetherCompatibilityRetryDeadline ||
+            now < nextTogetherCompatibilityRetryAt)
+        {
+            return;
+        }
+
+        nextTogetherCompatibilityRetryAt = now + TogetherCompatibilityRetryIntervalSeconds;
+        if (!TogetherCraftSpawnCompatibility.Applied)
+        {
+            TryApplyCompatibilityPatch("Together craft spawn", TogetherCraftSpawnCompatibility.Apply);
+        }
+
+        if (!TogetherCraftClickCompatibility.Applied)
+        {
+            TryApplyCompatibilityPatch("Together TryCraft click", TogetherCraftClickCompatibility.Apply);
+        }
     }
 
     private void LogPatchOrder(Type type, string methodName)
@@ -190,6 +246,7 @@ public sealed class CraftingTweaksPlugin : BaseUnityPlugin
 
     private void RuntimeUpdate()
     {
+        TryApplyPendingTogetherCompatibility();
         PlayerCamera camera = PlayerCamera.main;
         bool panelOpen = camera != null && camera.craftingPanel != null &&
                          camera.craftingPanel.activeInHierarchy;
@@ -456,6 +513,15 @@ internal static class CraftingSequence
     internal static bool InProgress { get; private set; }
     internal static int FinalRecipeIndex { get; private set; } = -1;
     internal static bool InternalCraftCall { get; set; }
+    private static bool cancelRequested;
+
+    internal static void RequestCancel()
+    {
+        if (InProgress)
+        {
+            cancelRequested = true;
+        }
+    }
 
     internal static IEnumerator Run(PlayerCamera camera, int finalRecipeIndex,
         int displayRecipeIndex, int requestedAmount)
@@ -467,19 +533,106 @@ internal static class CraftingSequence
         }
 
         InProgress = true;
+        cancelRequested = false;
         FinalRecipeIndex = finalRecipeIndex;
         int remaining = Mathf.Max(1, requestedAmount);
         int completed = 0;
         bool inventoryChanged = false;
+        bool cameraLost = false;
 
         try
         {
+            if (MultiplayerCompat.CanUseCraftRequest)
+            {
+                Recipe fallbackRecipe = Recipes.recipes[finalRecipeIndex];
+                float drainWaitSeconds = MultiplayerCompat.GetCraftWaitSeconds();
+                float drainDeadline = Time.realtimeSinceStartup + drainWaitSeconds;
+                bool drainedOutstanding = false;
+
+                while (MultiplayerCompat.IsRequestOutstanding)
+                {
+                    if (cancelRequested)
+                    {
+                        CraftingTweaksPlugin.Log?.LogInfo(
+                            "Together craft sequence cancelled while waiting for the previous craft request.");
+                        yield break;
+                    }
+
+                    drainedOutstanding = true;
+                    if (camera == null || camera.body == null || !MultiplayerCompat.CanUseCraftRequest)
+                    {
+                        CraftingTweaksPlugin.Log?.LogWarning(
+                            "Together craft sequence aborted before starting: the multiplayer session or player camera ended while waiting for the previous craft request.");
+                        if (camera != null)
+                        {
+                            camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                        }
+
+                        yield break;
+                    }
+
+                    if (Time.realtimeSinceStartup >= drainDeadline)
+                    {
+                        CraftingTweaksPlugin.Log?.LogWarning(
+                            $"Together craft sequence aborted before starting: the previous craft request did not settle within {drainWaitSeconds:0.0}s.");
+                        camera.DoAlert("Autocraft stopped waiting for the previous craft's answer.", false);
+                        camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                        yield break;
+                    }
+
+                    if (!MultiplayerCompat.TryRequestCraft(camera, fallbackRecipe,
+                            out _, out _, out _))
+                    {
+                        CraftingTweaksPlugin.Log?.LogWarning(
+                            "Together craft sequence aborted before starting: could not poll the previous craft request.");
+                        camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                        yield break;
+                    }
+
+                    yield return null;
+                }
+
+                if (drainedOutstanding)
+                {
+                    CraftingAvailabilityCache.Invalidate();
+                }
+            }
+
             while (remaining > 0)
             {
+                if (cancelRequested)
+                {
+                    break;
+                }
+
+                if (camera == null || camera.body == null)
+                {
+                    cameraLost = true;
+                    break;
+                }
+
                 bool craftedOne = false;
                 for (int step = 0; step < 32; step++)
                 {
+                    if (cancelRequested)
+                    {
+                        break;
+                    }
+
+                    if (camera == null || camera.body == null)
+                    {
+                        cameraLost = true;
+                        break;
+                    }
+
                     Recipe finalRecipe = Recipes.recipes[finalRecipeIndex];
+                    if (finalRecipe == null)
+                    {
+                        CraftingTweaksPlugin.Log?.LogWarning(
+                            "Component auto-craft stopped: the selected recipe is no longer available.");
+                        break;
+                    }
+
                     bool direct = CraftingInventory.GetItemsForRecipe(camera.body, finalRecipe) != null;
                     bool favoriteDirect = remaining == requestedAmount &&
                         FavoriteCraftOverride.IsArmed(finalRecipe) &&
@@ -537,13 +690,30 @@ internal static class CraftingSequence
                 }
             }
 
-            if (completed <= 0)
+            if (cameraLost)
             {
-                camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                CraftingTweaksPlugin.Log?.LogInfo(
+                    $"Crafting sequence stopped after {completed}/{requestedAmount} crafts because the player camera or body became unavailable.");
+            }
+            else if (cancelRequested)
+            {
+                CraftingTweaksPlugin.Log?.LogInfo(
+                    $"Crafting sequence cancelled after {completed}/{requestedAmount} crafts.");
+            }
+            else if (completed <= 0)
+            {
+                if (camera != null)
+                {
+                    camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                }
             }
             else if (completed < requestedAmount)
             {
-                camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                if (camera != null)
+                {
+                    camera.PlayUISound(PlayerCamera.UISoundType.Deny);
+                }
+
                 CraftingTweaksPlugin.Log?.LogInfo(
                     $"Bulk craft stopped after {completed}/{requestedAmount} crafts; no further craft path was available.");
             }
@@ -551,9 +721,10 @@ internal static class CraftingSequence
         finally
         {
             InProgress = false;
+            cancelRequested = false;
             FinalRecipeIndex = -1;
             InternalCraftCall = false;
-            if (camera && inventoryChanged)
+            if (camera != null && inventoryChanged)
             {
                 camera.selectedRecipe = displayRecipeIndex;
                 camera.RefreshCurrentlySelectedRecipe();
@@ -566,13 +737,102 @@ internal static class CraftingSequence
         int displayRecipeIndex, Recipe recipe, bool allowFavoriteOverride,
         bool waitForResult, Action<bool> completedCallback)
     {
+        string recipeName = recipe?.simpleName ?? "<null>";
         if (MultiplayerCompat.CanUseCraftRequest)
         {
+            float waitSeconds = MultiplayerCompat.GetCraftWaitSeconds();
+            float deadline = Time.realtimeSinceStartup + waitSeconds;
+            bool ready = false;
+            bool readyTimedOut = false;
+            string readyFailure = string.Empty;
+
+            while (true)
+            {
+                if (cancelRequested)
+                {
+                    completedCallback?.Invoke(false);
+                    yield break;
+                }
+
+                if (camera == null || camera.body == null || !MultiplayerCompat.CanUseCraftRequest)
+                {
+                    readyFailure = "multiplayer session or player ended";
+                    break;
+                }
+
+                bool recipeReady;
+                try
+                {
+                    recipeReady = recipe.GetItemsForRecipe() != null;
+                    if (!recipeReady && allowFavoriteOverride &&
+                        FavoriteCraftOverride.IsArmed(recipe))
+                    {
+                        // Scope must never span a yield: restore favourite flags
+                        // immediately after the synchronous readiness check.
+                        using (FavoriteIngredientScope scope = FavoriteIngredientScope.Begin(camera))
+                        {
+                            recipeReady = recipe.GetItemsForRecipe() != null;
+                        }
+                    }
+                }
+                catch (Exception exception)
+                {
+                    readyFailure = $"recipe readiness check failed: {exception.Message}";
+                    break;
+                }
+
+                if (recipeReady)
+                {
+                    ready = true;
+                    break;
+                }
+
+                if (Time.realtimeSinceStartup >= deadline)
+                {
+                    readyFailure = $"ingredients not synced within {waitSeconds:0.0}s";
+                    readyTimedOut = true;
+                    break;
+                }
+
+                yield return null;
+            }
+
+            if (!ready)
+            {
+                if (cancelRequested)
+                {
+                    completedCallback?.Invoke(false);
+                    yield break;
+                }
+
+                if (readyTimedOut)
+                {
+                    if (camera != null)
+                    {
+                        camera.DoAlert("Autocraft stopped: ingredients never became ready.", false);
+                    }
+                }
+
+                CraftingTweaksPlugin.Log?.LogWarning(
+                    $"Together craft not started for {recipeName}: {readyFailure}.");
+                completedCallback?.Invoke(false);
+                yield break;
+            }
+
+            if (cancelRequested || camera == null || camera.body == null)
+            {
+                completedCallback?.Invoke(false);
+                yield break;
+            }
+
             CraftingTweaksUi.NotifyCraftStarted();
             bool pending;
             bool accepted = false;
             string reason = string.Empty;
             bool started;
+            bool sawPending = false;
+            bool requestPollFailed = false;
+            bool timedOut = false;
             FavoriteIngredientScope favoriteScope = null;
 
             try
@@ -584,6 +844,10 @@ internal static class CraftingSequence
 
                 started = MultiplayerCompat.TryRequestCraft(camera, recipe,
                     out pending, out accepted, out reason);
+                if (pending)
+                {
+                    sawPending = true;
+                }
 
                 if (started && favoriteScope != null && (pending || accepted))
                 {
@@ -612,22 +876,45 @@ internal static class CraftingSequence
 
             RestoreDisplayRecipe(camera, displayRecipeIndex, craftRecipeIndex);
 
-            float deadline = Time.unscaledTime + CraftStepTimeoutSeconds;
-            while (pending && Time.unscaledTime < deadline)
+            while (pending && !cancelRequested)
             {
                 yield return null;
+                if (cancelRequested)
+                {
+                    break;
+                }
+
+                if (camera == null || camera.body == null)
+                {
+                    accepted = false;
+                    reason = "player-camera-ended";
+                    requestPollFailed = true;
+                    break;
+                }
+
+                if (Time.realtimeSinceStartup >= deadline)
+                {
+                    reason = "timeout";
+                    accepted = false;
+                    timedOut = true;
+                    break;
+                }
+
                 if (!MultiplayerCompat.TryRequestCraft(camera, recipe,
                         out pending, out accepted, out reason))
                 {
                     accepted = false;
+                    reason = "request-unavailable";
+                    requestPollFailed = true;
                     break;
                 }
             }
 
-            if (pending)
+            bool cancelled = cancelRequested;
+            if (cancelled)
             {
-                reason = "timeout";
                 accepted = false;
+                reason = "cancelled";
             }
 
             CraftingAvailabilityCache.Invalidate();
@@ -637,10 +924,33 @@ internal static class CraftingSequence
                 CraftPlanFailureCache.Clear();
             }
 
-            if (!accepted)
+            if (timedOut && camera != null)
             {
-                CraftingTweaksPlugin.Log?.LogWarning(
-                    $"Together rejected craft {recipe.simpleName}: {reason}");
+                camera.DoAlert("Autocraft stopped waiting for the host's answer.", false);
+            }
+
+            if (!accepted && !cancelled)
+            {
+                if (timedOut)
+                {
+                    CraftingTweaksPlugin.Log?.LogWarning(
+                        $"Together craft wait timed out after {waitSeconds:0.0}s for {recipeName}.");
+                }
+                else if (requestPollFailed)
+                {
+                    CraftingTweaksPlugin.Log?.LogWarning(
+                        $"Together craft request polling failed for {recipeName}: {reason}");
+                }
+                else if (sawPending)
+                {
+                    CraftingTweaksPlugin.Log?.LogWarning(
+                        $"Together server rejected craft {recipeName}: {reason}");
+                }
+                else
+                {
+                    CraftingTweaksPlugin.Log?.LogWarning(
+                        $"Together craft precheck/immediate failure for {recipeName}: {reason}");
+                }
             }
 
             completedCallback?.Invoke(accepted);
@@ -661,6 +971,12 @@ internal static class CraftingSequence
     private static IEnumerator CraftThroughCamera(PlayerCamera camera, int craftRecipeIndex,
         int displayRecipeIndex, Recipe recipe, bool waitForResult, Action<bool> progressedCallback)
     {
+        if (camera == null || camera.body == null || recipe == null)
+        {
+            progressedCallback?.Invoke(false);
+            yield break;
+        }
+
         float before = CraftingInventory.ResultMetric(camera.body, recipe.result);
 
         InternalCraftCall = true;
@@ -689,6 +1005,11 @@ internal static class CraftingSequence
     private static void RestoreDisplayRecipe(PlayerCamera camera, int displayRecipeIndex,
         int craftRecipeIndex)
     {
+        if (camera == null)
+        {
+            return;
+        }
+
         if (displayRecipeIndex >= 0 && Recipes.recipes != null &&
             displayRecipeIndex < Recipes.recipes.Count)
         {
@@ -706,11 +1027,25 @@ internal static class CraftingSequence
         float before, string recipeName, Action<bool> progressedCallback = null)
     {
         float deadline = Time.unscaledTime + CraftStepTimeoutSeconds;
-        bool progressed = CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
+        bool cameraLost = camera == null || camera.body == null;
+        bool progressed = !cameraLost &&
+                          CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
         float nextPollAt = Time.unscaledTime + CraftResultPollIntervalSeconds;
-        while (!progressed && Time.unscaledTime < deadline)
+        while (!progressed && !cameraLost && !cancelRequested &&
+               Time.unscaledTime < deadline)
         {
             yield return null;
+            if (cancelRequested)
+            {
+                break;
+            }
+
+            if (camera == null || camera.body == null)
+            {
+                cameraLost = true;
+                break;
+            }
+
             if (Time.unscaledTime < nextPollAt)
             {
                 continue;
@@ -718,6 +1053,12 @@ internal static class CraftingSequence
 
             nextPollAt = Time.unscaledTime + CraftResultPollIntervalSeconds;
             progressed = CraftingInventory.ResultMetric(camera.body, result) > before + 0.01f;
+        }
+
+        if (cancelRequested || cameraLost)
+        {
+            progressedCallback?.Invoke(false);
+            yield break;
         }
 
         if (!progressed)

@@ -17,9 +17,14 @@ internal static class QolUnknownCompatibility
     private const string QolIngredientLookupOwner = "org.bepinex.plugins.qol.ingredientlookup";
     private const string QolCraftFavouritesOwner = "org.bepinex.plugins.qol.craftfavourites";
     private const string QolUncraftedFilterOwner = "org.bepinex.plugins.qol.uncraftedfilter";
+    private const string QolPinnedRecipeOwner = "org.bepinex.plugins.qol.pinnedrecipe";
     private const string BulkModuleId = "qol_craft_bulk";
     private const string PreviewModuleId = "qol_ui_preview";
     private const string AdditionalRecipeOptionsModuleId = "qol_craft_uncrafted";
+    private const string AdditionalRecipeOptionsSettingId = "qol.game.additionalrecipes";
+    private const string AdditionalRecipeOptionsTitle = "Additional Recipe Options";
+    private const string AdditionalRecipeOptionsReason =
+        "QOL Unknown's Additional Recipe Options module is disabled because Crafting Tweaks owns crafting favorites and recipe list behavior. Use Crafting Tweaks' Favorites panel and heart button instead.";
 
     private static readonly string[] QolRecipeListPrefixOwners =
     {
@@ -40,8 +45,11 @@ internal static class QolUnknownCompatibility
         QolPreviewOwner,
         QolIngredientLookupOwner,
         QolCraftFavouritesOwner,
-        QolUncraftedFilterOwner
+        QolUncraftedFilterOwner,
+        QolPinnedRecipeOwner
     };
+
+    private static MethodInfo qolEnsureRegisteredDefinitions;
 
     internal static void DisableQolCraftingModulesEarly(ManualLogSource logger = null)
     {
@@ -115,6 +123,7 @@ internal static class QolUnknownCompatibility
         logger?.LogInfo("QOL Unknown compatibility: routed RecipeFilterPatch.RefreshRecipeListForItem through Crafting Tweaks.");
 
         PatchQolSettingsMenu(harmony, logger);
+        PatchQolModOptionsMenu(harmony, logger);
     }
 
     private static void DisableQolCraftingModules(ManualLogSource logger)
@@ -196,6 +205,265 @@ internal static class QolUnknownCompatibility
         logger?.LogInfo("QOL Unknown compatibility: settings menu rows will show Crafting Tweaks supersession notices.");
     }
 
+    private static void PatchQolModOptionsMenu(Harmony harmony, ManualLogSource logger)
+    {
+        Type modOptionsMenu = FindQolType("QoL_Unknown.ModOptionsMenu");
+        if (modOptionsMenu == null)
+        {
+            return;
+        }
+
+        MethodInfo selectTab = AccessTools.Method(typeof(SettingsMenu), "SelectTab",
+            new[] { typeof(Setting.SettingCategory) });
+        MethodInfo prefix = AccessTools.Method(typeof(QolUnknownCompatibility),
+            nameof(SettingsMenuSelectTabPrefix));
+        MethodInfo postfix = AccessTools.Method(typeof(QolUnknownCompatibility),
+            nameof(SettingsMenuSelectTabPostfix));
+
+        if (selectTab == null || prefix == null || postfix == null)
+        {
+            logger?.LogWarning("QOL Unknown compatibility: QoL mod options menu hook was not found.");
+            return;
+        }
+
+        qolEnsureRegisteredDefinitions = modOptionsMenu.GetMethod(
+            "EnsureRegisteredDefinitionsInLiveSettings",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: new[] { typeof(bool), typeof(bool) },
+            modifiers: null);
+        if (qolEnsureRegisteredDefinitions == null)
+        {
+            logger?.LogWarning(
+                "QOL Unknown compatibility: QoL ModOptions definition sync method was not found; settings row lookup relies on startup registration.");
+        }
+
+        Patches patches = Harmony.GetPatchInfo(selectTab);
+        if (patches?.Postfixes.Any(patch => patch.owner == CraftingTweaksPlugin.PluginGuid) == true)
+        {
+            return;
+        }
+
+        harmony.Patch(selectTab,
+            prefix: new HarmonyMethod(prefix)
+            {
+                priority = Priority.First
+            },
+            postfix: new HarmonyMethod(postfix)
+            {
+                priority = Priority.Last
+            });
+        PatchQolSettingStateGuards(harmony);
+        logger?.LogInfo("QOL Unknown compatibility: QoL mod options setting rows will show Crafting Tweaks supersession notices.");
+    }
+
+    private static void PatchQolSettingStateGuards(Harmony harmony)
+    {
+        MethodInfo applyAll = AccessTools.Method(typeof(Settings), "ApplyAll");
+        MethodInfo loadSettings = AccessTools.Method(typeof(Settings), "LoadSettings");
+        MethodInfo saveSettings = AccessTools.Method(typeof(Settings), "SaveSettings");
+        MethodInfo postfix = AccessTools.Method(typeof(QolUnknownCompatibility),
+            nameof(QolSettingStateGuardPostfix));
+        MethodInfo savePrefix = AccessTools.Method(typeof(QolUnknownCompatibility),
+            nameof(QolSettingStateGuardSavePrefix));
+
+        if (postfix == null || savePrefix == null)
+        {
+            return;
+        }
+
+        PatchQolSettingStateGuard(harmony, applyAll, null, postfix);
+        PatchQolSettingStateGuard(harmony, loadSettings, null, postfix);
+        PatchQolSettingStateGuard(harmony, saveSettings, savePrefix, null);
+    }
+
+    private static void PatchQolSettingStateGuard(Harmony harmony, MethodInfo target,
+        MethodInfo prefix, MethodInfo postfix)
+    {
+        if (target == null)
+        {
+            return;
+        }
+
+        Patches patches = Harmony.GetPatchInfo(target);
+        bool alreadyPatched = prefix != null
+            ? patches?.Prefixes.Any(patch => patch.owner == CraftingTweaksPlugin.PluginGuid) == true
+            : patches?.Postfixes.Any(patch => patch.owner == CraftingTweaksPlugin.PluginGuid) == true;
+        if (alreadyPatched)
+        {
+            return;
+        }
+
+        harmony.Patch(target,
+            prefix: prefix != null
+                ? new HarmonyMethod(prefix) { priority = Priority.First }
+                : null,
+            postfix: postfix != null
+                ? new HarmonyMethod(postfix) { priority = Priority.Last }
+                : null);
+    }
+
+    private static void QolSettingStateGuardPostfix()
+    {
+        EnforceQolCraftingSettingsDisabled();
+    }
+
+    private static void QolSettingStateGuardSavePrefix()
+    {
+        EnforceQolCraftingSettingsDisabled();
+    }
+
+    private static void EnforceQolCraftingSettingsDisabled()
+    {
+        try
+        {
+            if (Settings.settings != null)
+            {
+                foreach (Setting setting in Settings.settings)
+                {
+                    if (setting is SettingBool settingBool &&
+                        string.Equals(setting.name, AdditionalRecipeOptionsSettingId,
+                            StringComparison.Ordinal))
+                    {
+                        settingBool.value = false;
+                        break;
+                    }
+                }
+            }
+
+            UpdateLoadedQolModules(CraftingTweaksPlugin.Log);
+        }
+        catch (Exception ex)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug(
+                $"QOL Unknown compatibility: failed to keep Additional Recipe Options disabled: {ex.Message}");
+        }
+    }
+
+    private static void SettingsMenuSelectTabPrefix()
+    {
+        try
+        {
+            qolEnsureRegisteredDefinitions?.Invoke(null, new object[] { false, false });
+        }
+        catch (Exception ex)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug(
+                $"QOL Unknown compatibility: failed to sync QoL setting definitions before opening a settings tab: {ex.Message}");
+        }
+    }
+
+    private static void SettingsMenuSelectTabPostfix(SettingsMenu __instance,
+        Setting.SettingCategory category)
+    {
+        try
+        {
+            ApplyQolModOptionsOverrides(__instance, category);
+        }
+        catch (Exception ex)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug(
+                $"QOL Unknown compatibility: failed to mark QoL mod options row: {ex.Message}");
+        }
+    }
+
+    private static void ApplyQolModOptionsOverrides(SettingsMenu menu,
+        Setting.SettingCategory category)
+    {
+        if (menu == null)
+        {
+            return;
+        }
+
+        IList spawnedSettings = AccessTools.Field(typeof(SettingsMenu), "spawnedSettings")
+            ?.GetValue(menu) as IList;
+        if (spawnedSettings == null || spawnedSettings.Count == 0)
+        {
+            return;
+        }
+
+        int rowIndex = 0;
+        int targetIndex = -1;
+        Setting targetSetting = null;
+        foreach (Setting setting in Settings.GetAllSettings())
+        {
+            if (setting == null || setting.category != category)
+            {
+                continue;
+            }
+
+            if (string.Equals(setting.name, AdditionalRecipeOptionsSettingId,
+                    StringComparison.Ordinal))
+            {
+                targetIndex = rowIndex;
+                targetSetting = setting;
+                break;
+            }
+
+            rowIndex++;
+        }
+
+        if (targetSetting is SettingBool settingBool)
+        {
+            settingBool.value = false;
+            UpdateLoadedQolModules(CraftingTweaksPlugin.Log);
+        }
+
+        GameObject row = targetIndex >= 0 && targetIndex < spawnedSettings.Count
+            ? spawnedSettings[targetIndex] as GameObject
+            : null;
+        if (!IsBoolSettingsRow(row))
+        {
+            CraftingTweaksPlugin.Log?.LogDebug(
+                "QOL Unknown compatibility: could not identify the standard Additional Recipe Options settings row by setting index.");
+            return;
+        }
+
+        ApplyDisabledSettingsMenuRow(row, AdditionalRecipeOptionsTitle,
+            AdditionalRecipeOptionsReason);
+    }
+
+    private static bool IsBoolSettingsRow(GameObject row)
+    {
+        return row != null &&
+               row.transform.childCount > 1 &&
+               row.transform.GetChild(0).GetComponent<TextMeshProUGUI>() != null &&
+               row.transform.GetChild(1).GetComponent<Toggle>() != null;
+    }
+
+    private static void ApplyDisabledSettingsMenuRow(GameObject row, string title, string reason)
+    {
+        if (row == null || row.transform.Find("CraftingTweaksCompatibilityHelp") != null)
+        {
+            return;
+        }
+
+        Toggle toggle = row.transform.childCount > 1
+            ? row.transform.GetChild(1).GetComponent<Toggle>()
+            : null;
+        if (toggle == null)
+        {
+            toggle = row.GetComponentInChildren<Toggle>(true);
+        }
+
+        if (toggle != null)
+        {
+            toggle.SetIsOnWithoutNotify(false);
+            toggle.interactable = false;
+        }
+
+        TextMeshProUGUI label = row.transform.childCount > 0
+            ? row.transform.GetChild(0).GetComponent<TextMeshProUGUI>()
+            : null;
+        if (label == null)
+        {
+            label = row.GetComponentInChildren<TextMeshProUGUI>(true);
+        }
+
+        ApplySupersededLabel(label, title);
+        AddHelpMarker(row.transform, title, reason, label);
+    }
+
     private static Type FindQolType(string fullName)
     {
         foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
@@ -242,16 +510,30 @@ internal static class QolUnknownCompatibility
             "QOL Unknown's bulk crafting is disabled because Crafting Tweaks owns the crafting list and craft execution path. Use Crafting Tweaks' +/- amount control in the crafting panel instead.");
         ApplyDisabledCraftingRow(optionsList, PreviewModuleId, "Crafting Preview",
             "QOL Unknown's crafting preview is disabled because Crafting Tweaks supplies the preview bars, ingredient markers, counters, and auto-craft-aware display.");
-        ApplyDisabledCraftingRow(optionsList, AdditionalRecipeOptionsModuleId, "Additional Recipe Options",
-            "QOL Unknown's Additional Recipe Options module is disabled because Crafting Tweaks owns crafting favorites and recipe list behavior. Use Crafting Tweaks' Favorites panel and heart button instead.");
+
+        // QoL 1.1.9 hides qol_craft_uncrafted from the Geofruit list
+        // (QoLSettingsMenu.GeofruitBlacklist); its ModOptions settings row is
+        // handled by PatchQolModOptionsMenu instead. Keep this fallback only
+        // for older QoL builds that still expose Toggle_qol_craft_uncrafted here.
+        if (optionsList.transform.Find("Toggle_" + AdditionalRecipeOptionsModuleId) != null)
+        {
+            ApplyDisabledCraftingRow(optionsList, AdditionalRecipeOptionsModuleId,
+                AdditionalRecipeOptionsTitle, AdditionalRecipeOptionsReason);
+        }
     }
 
     private static void ApplyDisabledCraftingRow(GameObject optionsList, string moduleId,
         string title, string reason)
     {
-        Transform row = optionsList.transform.Find("Toggle_" + moduleId) ??
-                        FindRowByLabel(optionsList.transform, title);
-        if (row == null || row.Find("CraftingTweaksCompatibilityHelp") != null)
+        Transform row = optionsList.transform.Find("Toggle_" + moduleId);
+        if (row == null)
+        {
+            CraftingTweaksPlugin.Log?.LogDebug(
+                $"QOL Unknown compatibility: Geofruit settings row Toggle_{moduleId} was not found.");
+            return;
+        }
+
+        if (row.Find("CraftingTweaksCompatibilityHelp") != null)
         {
             return;
         }
@@ -275,29 +557,21 @@ internal static class QolUnknownCompatibility
         }
 
         TextMeshProUGUI label = row.Find("Label")?.GetComponent<TextMeshProUGUI>();
-        if (label != null)
-        {
-            label.text = $"<s>{title}</s> <color=#BBD7FF><size=80%>(Crafting Tweaks)</size></color>\n" +
-                         "<color=#777777><size=80%>Superseded by Crafting Tweaks.</size></color>";
-            label.color = new Color(0.72f, 0.72f, 0.72f, 1f);
-            AddStrikeLine(label.transform);
-        }
-
+        ApplySupersededLabel(label, title);
         AddHelpMarker(row, title, reason, label);
     }
 
-    private static Transform FindRowByLabel(Transform optionsList, string title)
+    private static void ApplySupersededLabel(TextMeshProUGUI label, string title)
     {
-        foreach (TextMeshProUGUI label in optionsList.GetComponentsInChildren<TextMeshProUGUI>(true))
+        if (label == null)
         {
-            if (label != null &&
-                (label.text ?? string.Empty).IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return label.transform.parent;
-            }
+            return;
         }
 
-        return null;
+        label.text = $"<s>{title}</s> <color=#BBD7FF><size=80%>(Crafting Tweaks)</size></color>\n" +
+                     "<color=#777777><size=80%>Superseded by Crafting Tweaks.</size></color>";
+        label.color = new Color(0.72f, 0.72f, 0.72f, 1f);
+        AddStrikeLine(label.transform);
     }
 
     private static void AddStrikeLine(Transform labelTransform)

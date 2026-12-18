@@ -85,6 +85,7 @@ internal static class TryCraftPatch
     private static bool Prefix(PlayerCamera __instance, ref FavoriteIngredientScope __state)
     {
         __state = null;
+        CraftingTweaksPlugin.SuppressTogetherTryClick = false;
         if (__instance == null || Recipes.recipes == null || __instance.selectedRecipe < 0 ||
             __instance.selectedRecipe >= Recipes.recipes.Count)
         {
@@ -99,7 +100,18 @@ internal static class TryCraftPatch
         {
             if (!CraftingSequence.InternalCraftCall)
             {
-                __instance.PlayUISound(PlayerCamera.UISoundType.Deny);
+                if (MultiplayerCompat.IsSessionActive)
+                {
+                    CraftingTweaksPlugin.SuppressTogetherTryClick = true;
+                    CraftingSequence.RequestCancel();
+                    __instance.DoAlert(
+                        "Autocraft cancelled. An already-sent craft may still finish.", false);
+                }
+                else
+                {
+                    __instance.PlayUISound(PlayerCamera.UISoundType.Deny);
+                }
+
                 return false;
             }
 
@@ -122,6 +134,7 @@ internal static class TryCraftPatch
         {
             CraftingTweaksPlugin.Log?.LogInfo(
                 $"Bulk craft starting for {recipe.simpleName}; requested amount {bulkAmount}.");
+            CraftingTweaksPlugin.SuppressTogetherTryClick = true;
             CraftingTweaksPlugin.StartComponentSequence(__instance, recipe.index,
                 __instance.selectedRecipe, bulkAmount);
             return false;
@@ -157,6 +170,7 @@ internal static class TryCraftPatch
             {
                 CraftingTweaksPlugin.Log?.LogInfo(
                     $"Component auto-craft starting for {recipe.simpleName}; first QoL-style step is {firstStep.simpleName}.");
+                CraftingTweaksPlugin.SuppressTogetherTryClick = true;
                 CraftingTweaksPlugin.StartComponentSequence(__instance, recipe.index);
                 return false;
             }
@@ -188,6 +202,7 @@ internal static class TryCraftPatch
     [HarmonyFinalizer]
     private static Exception Finalizer(Exception __exception, FavoriteIngredientScope __state)
     {
+        CraftingTweaksPlugin.SuppressTogetherTryClick = false;
         __state?.Dispose();
         return __exception;
     }
