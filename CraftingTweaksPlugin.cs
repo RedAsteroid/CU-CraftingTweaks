@@ -825,6 +825,10 @@ internal static class CraftingSequence
                 yield break;
             }
 
+            bool waitForSyncedResult = waitForResult && recipe.result != null;
+            float resultBefore = waitForSyncedResult
+                ? CraftingInventory.ResultMetric(camera.body, recipe.result)
+                : 0f;
             CraftingTweaksUi.NotifyCraftStarted();
             bool pending;
             bool accepted = false;
@@ -917,9 +921,67 @@ internal static class CraftingSequence
                 reason = "cancelled";
             }
 
+            // A host receipt only proves the server committed the craft. On a
+            // client, the ingredient spend and result item arrive through
+            // separate sync paths, often after the receipt itself. Wait for
+            // the local result before returning so the next planner pass does
+            // not run against a stale inventory and stop the sequence.
+            bool receiptAccepted = accepted;
+            bool resultSyncFailed = false;
+            bool resultSyncCameraLost = false;
+            if (receiptAccepted && !cancelled && waitForSyncedResult)
+            {
+                bool resultSynced =
+                    CraftingInventory.ResultMetric(camera.body, recipe.result) > resultBefore + 0.01f;
+                float syncDeadline = Time.realtimeSinceStartup + CraftStepTimeoutSeconds;
+                float nextResultPollAt = Time.realtimeSinceStartup + CraftResultPollIntervalSeconds;
+                while (!resultSynced && !cancelRequested &&
+                       Time.realtimeSinceStartup < syncDeadline)
+                {
+                    yield return null;
+                    if (cancelRequested)
+                    {
+                        cancelled = true;
+                        break;
+                    }
+
+                    if (camera == null || camera.body == null)
+                    {
+                        resultSyncCameraLost = true;
+                        break;
+                    }
+
+                    if (Time.realtimeSinceStartup < nextResultPollAt)
+                    {
+                        continue;
+                    }
+
+                    nextResultPollAt = Time.realtimeSinceStartup + CraftResultPollIntervalSeconds;
+                    resultSynced =
+                        CraftingInventory.ResultMetric(camera.body, recipe.result) > resultBefore + 0.01f;
+                }
+
+                if (cancelled)
+                {
+                    accepted = false;
+                    reason = "cancelled";
+                }
+                else if (resultSyncCameraLost)
+                {
+                    accepted = false;
+                    reason = "player-camera-ended";
+                }
+                else if (!resultSynced)
+                {
+                    resultSyncFailed = true;
+                    accepted = false;
+                    reason = "result-sync-timeout";
+                }
+            }
+
             CraftingAvailabilityCache.Invalidate();
             CraftingTweaksUi.NotifyCraftCompleted();
-            if (accepted)
+            if (receiptAccepted)
             {
                 CraftPlanFailureCache.Clear();
             }
@@ -929,7 +991,21 @@ internal static class CraftingSequence
                 camera.DoAlert("Autocraft stopped waiting for the host's answer.", false);
             }
 
-            if (!accepted && !cancelled)
+            if (resultSyncFailed)
+            {
+                CraftingTweaksPlugin.Log?.LogWarning(
+                    $"Together craft accepted for {recipeName}, but its result did not sync locally within {CraftStepTimeoutSeconds:0.0}s; stopping before the next step.");
+                if (camera != null)
+                {
+                    camera.DoAlert("Autocraft stopped: the crafted item did not sync in time.", false);
+                }
+            }
+            else if (resultSyncCameraLost)
+            {
+                CraftingTweaksPlugin.Log?.LogWarning(
+                    $"Together craft accepted for {recipeName}, but the player camera ended before its result synced locally.");
+            }
+            else if (!accepted && !cancelled)
             {
                 if (timedOut)
                 {

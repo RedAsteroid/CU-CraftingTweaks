@@ -403,6 +403,13 @@ internal static class QolUnknownCompatibility
             rowIndex++;
         }
 
+        if (targetSetting == null)
+        {
+            // The Additional Recipe Options setting lives in a single category;
+            // other tabs have nothing to mark and should not emit diagnostics.
+            return;
+        }
+
         if (targetSetting is SettingBool settingBool)
         {
             settingBool.value = false;

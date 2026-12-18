@@ -36,6 +36,8 @@ dependency has been removed.
     (capped at 60s, covering readiness and receipt waits) with
     `Time.realtimeSinceStartup` timing and QOL timeout alerts, and distinguishes
     local precheck, server receipt, polling, and timeout failures in logs;
+  - after a client receipt is accepted, waits up to 4s for the crafted result
+    to appear in the local inventory before replanning the next step;
   - in a multiplayer session, clicking Craft again during an active sequence
     cancels the remaining steps and alerts that an already-sent craft may still
     finish (QOL-style cancel); single-player clicks keep the original Deny sound;
